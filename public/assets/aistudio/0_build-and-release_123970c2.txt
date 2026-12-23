@@ -1,0 +1,252 @@
+﻿2026-12-23T20:51:31.4590102Z Current runner version: '2.338.2'
+2026-12-23T20:51:31.4628589Z ##[group]Runner Image Provisioner
+2026-12-23T20:51:31.4630350Z Hosted Compute Agent
+2026-12-23T20:51:31.4631417Z Version: 20261207.648
+2026-12-23T20:51:31.4632653Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-23T20:51:31.4633975Z Build Date: 2026-12-07T12:11:09Z
+2026-12-23T20:51:31.4635322Z Worker ID: {d6e9c37e-79ea-4122-97ba-5449474c5337}
+2026-12-23T20:51:31.4670180Z Region: westus
+2026-12-23T20:51:31.4671234Z Cloud: Azure
+2026-12-23T20:51:31.4672335Z ##[endgroup]
+2026-12-23T20:51:31.4675257Z ##[group]Operating System
+2026-12-23T20:51:31.4676495Z Ubuntu
+2026-12-23T20:51:31.4677463Z 26.04.1
+2026-12-23T20:51:31.4678382Z LTS
+2026-12-23T20:51:31.4679904Z ##[endgroup]
+2026-12-23T20:51:31.4680930Z ##[group]Runner Image
+2026-12-23T20:51:31.4682027Z Image: ubuntu-26.04
+2026-12-23T20:51:31.4683126Z Version: 20261214.36.1
+2026-12-23T20:51:31.4685383Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-23T20:51:31.4688569Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+2026-12-23T20:51:31.4700869Z ##[endgroup]
+2026-12-23T20:51:31.4703088Z ##[group]GITHUB_TOKEN Permissions
+2026-12-23T20:51:31.4706573Z Contents: write
+2026-12-23T20:51:31.4707742Z Metadata: read
+2026-12-23T20:51:31.4708933Z ##[endgroup]
+2026-12-23T20:51:31.4713444Z Secret source: Actions
+2026-12-23T20:51:31.4715062Z Cache mode: write
+2026-12-23T20:51:31.4717064Z Prepare workflow directory
+2026-12-23T20:51:31.5534625Z Prepare all required actions
+2026-12-23T20:51:31.5737544Z Getting action download info
+2026-12-23T20:51:32.0845778Z Download action repository 'actions/checkout@v5' (SHA:fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09)
+2026-12-23T20:51:32.1950500Z Download action repository 'actions/setup-node@v5' (SHA:a0853c24544627f65ddf259abe73b1d18a591444)
+2026-12-23T20:51:32.9272802Z Complete job name: build-and-release
+2026-12-23T20:51:33.0346103Z ##[group]Run actions/checkout@v5
+2026-12-23T20:51:33.0347172Z with:
+2026-12-23T20:51:33.0347692Z   repository: Sn00w25/Cryo-Ops
+2026-12-23T20:51:33.0353553Z   token: ***
+2026-12-23T20:51:33.0354405Z   ssh-strict: true
+2026-12-23T20:51:33.0355207Z   ssh-user: git
+2026-12-23T20:51:33.0356041Z   persist-credentials: true
+2026-12-23T20:51:33.0356985Z   clean: true
+2026-12-23T20:51:33.0357823Z   sparse-checkout-cone-mode: true
+2026-12-23T20:51:33.0359032Z   fetch-depth: 1
+2026-12-23T20:51:33.0359899Z   fetch-tags: false
+2026-12-23T20:51:33.0360747Z   show-progress: true
+2026-12-23T20:51:33.0361589Z   lfs: false
+2026-12-23T20:51:33.0362385Z   submodules: false
+2026-12-23T20:51:33.0363076Z   set-safe-directory: true
+2026-12-23T20:51:33.0363674Z   allow-unsafe-pr-checkout: false
+2026-12-23T20:51:33.0364723Z env:
+2026-12-23T20:51:33.0365225Z   NODE_PORTABLE_VERSION: 22.14.0
+2026-12-23T20:51:33.0365807Z ##[endgroup]
+2026-12-23T20:51:33.1832849Z Syncing repository: Sn00w25/Cryo-Ops
+2026-12-23T20:51:33.1836051Z ##[group]Getting Git version info
+2026-12-23T20:51:33.1837432Z Working directory is '/home/runner/work/Cryo-Ops/Cryo-Ops'
+2026-12-23T20:51:33.1878633Z [command]/usr/bin/git version
+2026-12-23T20:51:33.2000556Z git version 2.56.1
+2026-12-23T20:51:33.2057442Z ##[endgroup]
+2026-12-23T20:51:33.2081231Z Temporarily overriding HOME='/home/runner/work/_temp/0dd92e6d-9950-4bf6-834e-fb76ba3bfb63' before making global git config changes
+2026-12-23T20:51:33.2100348Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-23T20:51:33.2121125Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Cryo-Ops/Cryo-Ops
+2026-12-23T20:51:33.4204560Z Deleting the contents of '/home/runner/work/Cryo-Ops/Cryo-Ops'
+2026-12-23T20:51:33.4207559Z ##[group]Initializing the repository
+2026-12-23T20:51:33.4214933Z [command]/usr/bin/git init /home/runner/work/Cryo-Ops/Cryo-Ops
+2026-12-23T20:51:33.4338401Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-23T20:51:33.4340939Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-23T20:51:33.4343053Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-23T20:51:33.4344118Z hint: call:
+2026-12-23T20:51:33.4345155Z hint:
+2026-12-23T20:51:33.4345979Z hint: 	git config --global init.defaultBranch <name>
+2026-12-23T20:51:33.4347004Z hint:
+2026-12-23T20:51:33.4348061Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-23T20:51:33.4350150Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-23T20:51:33.4351688Z hint:
+2026-12-23T20:51:33.4352515Z hint: 	git branch -m <name>
+2026-12-23T20:51:33.4353527Z hint:
+2026-12-23T20:51:33.4354779Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-23T20:51:33.4357055Z Initialized empty Git repository in /home/runner/work/Cryo-Ops/Cryo-Ops/.git/
+2026-12-23T20:51:33.4371212Z [command]/usr/bin/git remote add origin https://github.com/Sn00w25/Cryo-Ops
+2026-12-23T20:51:33.4435137Z ##[endgroup]
+2026-12-23T20:51:33.4436713Z ##[group]Disabling automatic garbage collection
+2026-12-23T20:51:33.4441314Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-23T20:51:33.4493542Z ##[endgroup]
+2026-12-23T20:51:33.4495123Z ##[group]Setting up auth
+2026-12-23T20:51:33.4501203Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-23T20:51:33.4547572Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-23T20:51:33.5920371Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-23T20:51:33.5942336Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-23T20:51:33.5947504Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-23T20:51:33.5951833Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-23T20:51:33.6178504Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-23T20:51:33.6235780Z ##[endgroup]
+2026-12-23T20:51:33.6241404Z ##[group]Fetching the repository
+2026-12-23T20:51:33.6251573Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +d0590a326d21a4a3289ab83709006d085dfddcab:refs/remotes/origin/main
+2026-12-23T20:51:34.2164780Z From https://github.com/Sn00w25/Cryo-Ops
+2026-12-23T20:51:34.2166563Z  * [new ref]         d0590a326d21a4a3289ab83709006d085dfddcab -> origin/main
+2026-12-23T20:51:34.2179552Z ##[endgroup]
+2026-12-23T20:51:34.2182039Z ##[group]Determining the checkout info
+2026-12-23T20:51:34.2184993Z ##[endgroup]
+2026-12-23T20:51:34.2187135Z [command]/usr/bin/git sparse-checkout disable
+2026-12-23T20:51:34.2257913Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-23T20:51:34.2300734Z ##[group]Checking out the ref
+2026-12-23T20:51:34.2305632Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-12-23T20:51:34.2605065Z Switched to a new branch 'main'
+2026-12-23T20:51:34.2634205Z branch 'main' set up to track 'origin/main'.
+2026-12-23T20:51:34.2642428Z ##[endgroup]
+2026-12-23T20:51:34.2733099Z [command]/usr/bin/git log -1 --format=%H
+2026-12-23T20:51:34.2801652Z d0590a326d21a4a3289ab83709006d085dfddcab
+2026-12-23T20:51:34.3134079Z ##[group]Run if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+2026-12-23T20:51:34.3136047Z [36;1mif [ "$EVENT_NAME" = "workflow_dispatch" ]; then[0m
+2026-12-23T20:51:34.3137589Z [36;1m  RAW="$INPUT_VERSION"[0m
+2026-12-23T20:51:34.3138941Z [36;1melse[0m
+2026-12-23T20:51:34.3139957Z [36;1m  RAW="${GITHUB_REF_NAME}"[0m
+2026-12-23T20:51:34.3141437Z [36;1mfi[0m
+2026-12-23T20:51:34.3142389Z [36;1mRAW="${RAW#v}"[0m
+2026-12-23T20:51:34.3144023Z [36;1mif ! printf '%s' "$RAW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then[0m
+2026-12-23T20:51:34.3146279Z [36;1m  echo "Ungültige Version: $RAW (erwartet z. B. v1.0.0)"[0m
+2026-12-23T20:51:34.3147937Z [36;1m  exit 1[0m
+2026-12-23T20:51:34.3149055Z [36;1mfi[0m
+2026-12-23T20:51:34.3150135Z [36;1mecho "version=$RAW" >> "$GITHUB_OUTPUT"[0m
+2026-12-23T20:51:34.3151664Z [36;1mecho "tag=v$RAW" >> "$GITHUB_OUTPUT"[0m
+2026-12-23T20:51:34.3199767Z shell: /usr/bin/bash -e {0}
+2026-12-23T20:51:34.3201007Z env:
+2026-12-23T20:51:34.3202066Z   NODE_PORTABLE_VERSION: 22.14.0
+2026-12-23T20:51:34.3203330Z   EVENT_NAME: workflow_dispatch
+2026-12-23T20:51:34.3204542Z   INPUT_VERSION: v1.0.0
+2026-12-23T20:51:34.3205615Z ##[endgroup]
+2026-12-23T20:51:34.3684543Z ##[group]Run actions/setup-node@v5
+2026-12-23T20:51:34.3686444Z with:
+2026-12-23T20:51:34.3687846Z   node-version: 22
+2026-12-23T20:51:34.3689685Z   always-auth: false
+2026-12-23T20:51:34.3691087Z   check-latest: false
+2026-12-23T20:51:34.3707242Z   token: ***
+2026-12-23T20:51:34.3708878Z   package-manager-cache: true
+2026-12-23T20:51:34.3710602Z env:
+2026-12-23T20:51:34.3711976Z   NODE_PORTABLE_VERSION: 22.14.0
+2026-12-23T20:51:34.3713704Z ##[endgroup]
+2026-12-23T20:51:34.6010660Z (node:2091) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-23T20:51:34.6015899Z Found in cache @ /opt/hostedtoolcache/node/22.24.0/x64
+2026-12-23T20:51:34.6020486Z ##[group]Environment details
+2026-12-23T20:51:34.6031195Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-23T20:51:35.2147328Z node: v22.24.0
+2026-12-23T20:51:35.2150486Z npm: 10.9.9
+2026-12-23T20:51:35.2153820Z yarn: 1.22.22
+2026-12-23T20:51:35.2156938Z ##[endgroup]
+2026-12-23T20:51:35.2376224Z ##[group]Run if [ -f package-lock.json ]; then
+2026-12-23T20:51:35.2377717Z [36;1mif [ -f package-lock.json ]; then[0m
+2026-12-23T20:51:35.2379459Z [36;1m  npm ci --legacy-peer-deps --no-audit --no-fund[0m
+2026-12-23T20:51:35.2380830Z [36;1melse[0m
+2026-12-23T20:51:35.2381989Z [36;1m  npm install --legacy-peer-deps --no-audit --no-fund[0m
+2026-12-23T20:51:35.2383408Z [36;1mfi[0m
+2026-12-23T20:51:35.2435550Z shell: /usr/bin/bash -e {0}
+2026-12-23T20:51:35.2436677Z env:
+2026-12-23T20:51:35.2437557Z   NODE_PORTABLE_VERSION: 22.14.0
+2026-12-23T20:51:35.2438771Z ##[endgroup]
+2026-12-23T20:51:56.9831089Z npm warn deprecated node-domexception@1.0.0: Use your platform's native DOMException instead
+2026-12-23T20:52:00.8899625Z 
+2026-12-23T20:52:00.8920395Z added 213 packages in 26s
+2026-12-23T20:52:00.9619806Z ##[group]Run npm run build:portable
+2026-12-23T20:52:00.9620214Z [36;1mnpm run build:portable[0m
+2026-12-23T20:52:00.9659540Z shell: /usr/bin/bash -e {0}
+2026-12-23T20:52:00.9659864Z env:
+2026-12-23T20:52:00.9660092Z   NODE_PORTABLE_VERSION: 22.14.0
+2026-12-23T20:52:00.9660371Z   RELEASE_VERSION: 1.0.0
+2026-12-23T20:52:00.9660678Z   GITHUB_REPOSITORY: Sn00w25/Cryo-Ops
+2026-12-23T20:52:00.9660989Z ##[endgroup]
+2026-12-23T20:52:01.0830984Z 
+2026-12-23T20:52:01.0832578Z > cryo-ops@1.0.0 build:portable
+2026-12-23T20:52:01.0833838Z > node scripts/build-portable.mjs
+2026-12-23T20:52:01.0834757Z 
+2026-12-23T20:52:01.1490868Z [Cryo Ops] Baue Portable-Paket v1.0.0 (Repo: Sn00w25/Cryo-Ops)…
+2026-12-23T20:52:01.6985380Z [33m(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+2026-12-23T20:52:01.6987528Z   - `__dirname` (vite.config.ts:22:40). Use `import.meta.dirname` instead
+2026-12-23T20:52:01.6989474Z Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.[39m
+2026-12-23T20:52:01.7221102Z [36mvite v8.4.5 [32mbuilding client environment for production...[36m[39m
+2026-12-23T20:52:01.7365500Z transforming...
+2026-12-23T20:52:02.3541080Z ✓ 2266 modules transformed.
+2026-12-23T20:52:02.4296987Z rendering chunks...
+2026-12-23T20:52:02.5796732Z computing gzip size...
+2026-12-23T20:52:02.5924819Z dist/index.html                   1.24 kB │ gzip:   0.55 kB
+2026-12-23T20:52:02.5937416Z [33m[plugin builtin:vite-reporter] 
+2026-12-23T20:52:02.5938413Z dist/assets/index-Bp8YlzhD.css   48.77 kB │ gzip:   9.23 kB
+2026-12-23T20:52:02.5949932Z (!) Some chunks are larger than 500 kB after minification. Consider:
+2026-12-23T20:52:02.5951287Z dist/assets/index-C6I6KRBD.js   820.85 kB │ gzip: 231.93 kB
+2026-12-23T20:52:02.5951981Z 
+2026-12-23T20:52:02.5979835Z - Using dynamic import() to code-split the application
+2026-12-23T20:52:02.6006060Z - Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+2026-12-23T20:52:02.6021225Z - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+2026-12-23T20:52:02.6050685Z [31m✗[39m Build failed in 874ms
+2026-12-23T20:52:02.6051637Z [31merror during build:
+2026-12-23T20:52:02.6052390Z   [31mBuild failed with 1 error:
+2026-12-23T20:52:02.6052925Z   
+2026-12-23T20:52:02.6054350Z   Error: [vite]: Rolldown failed to resolve import "react-is" from "/home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/recharts/es6/util/ReactUtils.js".
+2026-12-23T20:52:02.6055847Z   This is most likely unintended because it can break your application at runtime.
+2026-12-23T20:52:02.6056982Z   If you do want to externalize this module explicitly add it to
+2026-12-23T20:52:02.6057659Z   `build.rolldownOptions.external`
+2026-12-23T20:52:02.6058408Z       at viteLog (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36225:57)
+2026-12-23T20:52:02.6060012Z       at file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36262:71
+2026-12-23T20:52:02.6061517Z       at onwarn (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/@vitejs/plugin-react/dist/index.js:40:7)
+2026-12-23T20:52:02.6062912Z       at file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36262:28
+2026-12-23T20:52:02.6064342Z       at onRollupLog (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36257:65)
+2026-12-23T20:52:02.6065791Z       at onLog (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36017:4)
+2026-12-23T20:52:02.6067327Z       at file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/create-bundler-option-BpnDeInM.mjs:71:26
+2026-12-23T20:52:02.6069504Z       at logger (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/create-bundler-option-BpnDeInM.mjs:62:3)
+2026-12-23T20:52:02.6071835Z       at onLog (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/create-bundler-option-BpnDeInM.mjs:2949:9)[31m
+2026-12-23T20:52:02.6073803Z       at aggregateBindingErrorsIntoJsError (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/error-CU4ae_tH.mjs:142:18)
+2026-12-23T20:52:02.6075726Z       at unwrapBindingResult (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/error-CU4ae_tH.mjs:110:128)
+2026-12-23T20:52:02.6077400Z       at #build (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/rolldown/dist/shared/rolldown-B338efnl.mjs:120:26)
+2026-12-23T20:52:02.6079273Z       at async buildEnvironment (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36132:66)
+2026-12-23T20:52:02.6080942Z       at async Object.build (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36594:19)
+2026-12-23T20:52:02.6082591Z       at async Object.buildApp (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/chunks/node.js:36591:153)
+2026-12-23T20:52:02.6084202Z       at async CAC.<anonymous> (file:///home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/dist/node/cli.js:1045:3) {
+2026-12-23T20:52:02.6085178Z     errors: [Getter/Setter]
+2026-12-23T20:52:02.6085678Z   }[39m
+2026-12-23T20:52:02.6322522Z node:internal/errors:983
+2026-12-23T20:52:02.6323666Z   const err = new Error(message);
+2026-12-23T20:52:02.6324965Z               ^
+2026-12-23T20:52:02.6325850Z 
+2026-12-23T20:52:02.6327225Z Error: Command failed: /opt/hostedtoolcache/node/22.24.0/x64/bin/node /home/runner/work/Cryo-Ops/Cryo-Ops/node_modules/vite/bin/vite.js build
+2026-12-23T20:52:02.6328998Z     at genericNodeError (node:internal/errors:983:15)
+2026-12-23T20:52:02.6329995Z     at wrappedFn (node:internal/errors:537:14)
+2026-12-23T20:52:02.6330922Z     at checkExecSyncError (node:child_process:916:11)
+2026-12-23T20:52:02.6331750Z     at execFileSync (node:child_process:952:15)
+2026-12-23T20:52:02.6332844Z     at file:///home/runner/work/Cryo-Ops/Cryo-Ops/scripts/build-portable.mjs:29:1
+2026-12-23T20:52:02.6333926Z     at ModuleJob.run (node:internal/modules/esm/module_job:343:25)
+2026-12-23T20:52:02.6335023Z     at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:681:26)
+2026-12-23T20:52:02.6336363Z     at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5) {
+2026-12-23T20:52:02.6337328Z   status: 1,
+2026-12-23T20:52:02.6337860Z   signal: null,
+2026-12-23T20:52:02.6338451Z   output: [ null, null, null ],
+2026-12-23T20:52:02.6343034Z   pid: 2206,
+2026-12-23T20:52:02.6343574Z   stdout: null,
+2026-12-23T20:52:02.6344099Z   stderr: null
+2026-12-23T20:52:02.6344615Z }
+2026-12-23T20:52:02.6344971Z 
+2026-12-23T20:52:02.6345299Z Node.js v22.24.0
+2026-12-23T20:52:02.6458063Z ##[error]Process completed with exit code 1.
+2026-12-23T20:52:02.6632047Z Post job cleanup.
+2026-12-23T20:52:02.7699900Z [command]/usr/bin/git version
+2026-12-23T20:52:02.7780242Z git version 2.56.1
+2026-12-23T20:52:02.7854329Z Temporarily overriding HOME='/home/runner/work/_temp/71087ad0-e303-408d-84fd-c541dab34187' before making global git config changes
+2026-12-23T20:52:02.7856449Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-23T20:52:02.7857947Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/Cryo-Ops/Cryo-Ops
+2026-12-23T20:52:02.7931239Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-23T20:52:02.7994506Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-23T20:52:02.8570848Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-23T20:52:02.8610270Z http.https://github.com/.extraheader
+2026-12-23T20:52:02.8669100Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+2026-12-23T20:52:02.8703381Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-23T20:52:02.9260383Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-23T20:52:02.9408160Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-23T20:52:03.0110724Z Cleaning up orphan processes
