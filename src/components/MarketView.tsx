@@ -59,6 +59,8 @@ interface MarketViewProps {
   defaultRegionId: number;
   excludeFlags: ExcludeFlags;
   syncStatus: SyncJobStatus;
+  advancedMode: boolean;
+  onSetAdvancedMode: (value: boolean) => void;
   onUpdateExcludeFlags: (flags: ExcludeFlags) => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', message: string) => void;
   onRegionsUpdated: (regions: RegionInfo[]) => void;
@@ -221,13 +223,17 @@ export function MarketView({
   defaultRegionId,
   excludeFlags,
   syncStatus,
+  advancedMode,
+  onSetAdvancedMode,
   onUpdateExcludeFlags,
   onNotify,
   onRegionsUpdated,
 }: MarketViewProps) {
   const [regionId, setRegionId] = useState<number>(defaultRegionId);
-  const [advancedMode, setAdvancedMode] = useState(false);
   const [groups, setGroups] = useState<MarketGroup[]>([]);
+  const [groupsLoadedOnce, setGroupsLoadedOnce] = useState(false);
+  const [groupSyncRequested, setGroupSyncRequested] = useState(false);
+  const [groupSyncError, setGroupSyncError] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Set<number>>(new Set());
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
@@ -299,6 +305,8 @@ export function MarketView({
       }
     } catch {
       // ignore
+    } finally {
+      setGroupsLoadedOnce(true);
     }
   }, []);
 
@@ -417,17 +425,23 @@ export function MarketView({
   };
 
   const handleSyncGroups = async () => {
+    setGroupSyncRequested(true);
+    setGroupSyncError(null);
     try {
       const res = await fetch('/api/market/groups/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: false }),
       });
-      if (res.ok) {
-        onNotify('info', 'EVE-Marktgruppen werden gedrosselt aus ESI geladen…');
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error ?? `Marktgruppen-Abruf fehlgeschlagen (HTTP ${res.status}).`);
       }
+      onNotify('info', 'EVE-Marktgruppen werden gedrosselt aus ESI geladen…');
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Fehler beim Gruppen-Sync');
+      const msg = err instanceof Error ? err.message : 'Fehler beim Gruppen-Sync';
+      setGroupSyncError(msg);
+      onNotify('error', msg);
     }
   };
 
@@ -870,7 +884,7 @@ export function MarketView({
           {advancedMode ? (
             <button
               type="button"
-              onClick={() => setAdvancedMode(false)}
+              onClick={() => onSetAdvancedMode(false)}
               title="Zurück zur Standard-Ansicht"
               className="flex items-center gap-1.5 rounded-lg border border-[#c4b5fd]/40 bg-[#c4b5fd]/14 px-3 py-1.5 font-sans text-xs font-medium text-[#ddd6fe] transition-colors hover:bg-[#c4b5fd]/22 whitespace-nowrap"
             >
@@ -880,7 +894,7 @@ export function MarketView({
           ) : (
             <button
               type="button"
-              onClick={() => setAdvancedMode(true)}
+              onClick={() => onSetAdvancedMode(true)}
               title="Erweiterte Markt-Optionen öffnen"
               aria-label="Erweiterte Markt-Optionen öffnen"
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-[#171b22] text-[#98a2b3] transition-colors hover:border-[#c4b5fd]/50 hover:bg-[#1e232c] hover:text-[#c4b5fd]"
@@ -1022,22 +1036,105 @@ export function MarketView({
           </div>
 
           <div className="flex-1 overflow-y-auto pb-6">
-            {groups.length === 0 ? (
-              <p className="px-4 py-6 text-xs leading-relaxed text-[#667085]">
-                Noch keine Marktgruppen lokal gespeichert.{' '}
-                {advancedMode ? (
-                  <>
-                    Klicke oben auf <strong className="text-[#98a2b3]">„Marktgruppen aus ESI laden“</strong> oder suche direkt nach einem exakten Item-Namen über den ESI-Button.
-                  </>
-                ) : (
-                  <>
-                    Öffne oben rechts das <strong className="text-[#98a2b3]">Zahnrad</strong>, um Marktgruppen oder einzelne Items über ESI zu laden.
-                  </>
-                )}
-              </p>
-            ) : (
-              renderGroupTree(null, 0)
-            )}
+            {(() => {
+              const effectiveGroupError =
+                groupSyncError ??
+                (groupSyncRequested && !syncStatus.running && (syncStatus.lastError || syncStatus.failed > 0)
+                  ? syncStatus.lastError ?? `${syncStatus.failed} Marktgruppe(n) konnten nicht geladen werden.`
+                  : null);
+
+              if (!groupsLoadedOnce) {
+                return (
+                  <p className="px-4 py-6 text-xs text-[#667085]">Lade Marktgruppen…</p>
+                );
+              }
+
+              if (groups.length === 0) {
+                return (
+                  <div className="mx-3 mt-2 space-y-3 rounded-xl border border-white/[0.08] bg-[#131720] p-4">
+                    {syncStatus.running ? (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center gap-2 text-xs font-medium text-[#f3f5f8]">
+                          <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#93c5fd]" />
+                          <span>Lade Marktgruppen…</span>
+                        </div>
+                        <div className="font-mono text-[11px] text-[#98a2b3] tabular-nums">
+                          {syncStatus.completed} / {syncStatus.total || '…'}
+                          {syncStatus.failed > 0 ? ` · ${syncStatus.failed} Fehler` : ''}
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                          <div
+                            className="h-full rounded-full bg-[#93c5fd] transition-all"
+                            style={{
+                              width: `${syncStatus.total > 0 ? Math.min(100, (syncStatus.completed / syncStatus.total) * 100) : 12}%`,
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleAbort()}
+                          className="w-full rounded-lg border border-white/[0.1] bg-[#1a1f29] px-3 py-1.5 text-xs font-medium text-[#d5d9e0] transition-colors hover:border-[#fda4af]/40 hover:text-[#fecdd3]"
+                        >
+                          Abbrechen
+                        </button>
+                      </div>
+                    ) : effectiveGroupError ? (
+                      <div className="space-y-3">
+                        <div className="flex items-start gap-2 text-xs leading-relaxed text-[#fef08a]">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#fcd34d]" />
+                          <span>{effectiveGroupError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncGroups()}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#fcd34d] px-3 py-2 text-xs font-semibold text-[#1a1406] transition-colors hover:bg-[#fde68a]"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          <span>Erneut versuchen (Retry)</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <p className="text-xs leading-relaxed text-[#98a2b3]">
+                          Noch keine Marktgruppen lokal gespeichert. Lade sie einmalig von EVE ESI, um alle Kategorien und Items zu durchsuchen.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleSyncGroups()}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#93c5fd] px-3 py-2 text-xs font-semibold text-[#0c1524] transition-colors hover:bg-[#bfdbfe]"
+                        >
+                          <Database className="h-3.5 w-3.5" />
+                          <span>Marktgruppen laden</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <>
+                  {effectiveGroupError && (
+                    <div className="mx-3 mb-2 space-y-2 rounded-xl border border-[#fcd34d]/30 bg-[#fcd34d]/[0.07] p-3">
+                      <div className="flex items-start gap-2 text-[11px] leading-relaxed text-[#fef08a]">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#fcd34d]" />
+                        <span>{effectiveGroupError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={syncStatus.running}
+                        onClick={() => void handleSyncGroups()}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#fcd34d] px-2.5 py-1.5 text-[11px] font-semibold text-[#1a1406] transition-colors hover:bg-[#fde68a] disabled:opacity-50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>Fehlende Gruppen erneut laden (Retry)</span>
+                      </button>
+                    </div>
+                  )}
+                  {renderGroupTree(null, 0)}
+                </>
+              );
+            })()}
           </div>
         </aside>
 

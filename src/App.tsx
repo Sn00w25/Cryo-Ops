@@ -50,6 +50,7 @@ export default function App() {
   const [deleteFilesToo, setDeleteFilesToo] = useState(true);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [marketAdvancedMode, setMarketAdvancedMode] = useState(false);
   const [shutdownConfirmOpen, setShutdownConfirmOpen] = useState(false);
   const [appShutDown, setAppShutDown] = useState(false);
 
@@ -440,6 +441,8 @@ export default function App() {
                 }
               }
               syncStatus={syncStatus}
+              advancedMode={marketAdvancedMode}
+              onSetAdvancedMode={setMarketAdvancedMode}
               onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
               onNotify={notify}
               onRegionsUpdated={setRegions}
@@ -472,6 +475,7 @@ export default function App() {
       <UpdateModal
         open={updateModalOpen}
         status={updateStatus}
+        advancedMode={marketAdvancedMode}
         onClose={() => setUpdateModalOpen(false)}
         onStatusUpdated={setUpdateStatus}
         onNotify={notify}

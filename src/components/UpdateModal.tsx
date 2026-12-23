@@ -15,6 +15,7 @@ import type { UpdateStatus } from '../../shared/types.ts';
 interface UpdateModalProps {
   open: boolean;
   status: UpdateStatus | null;
+  advancedMode?: boolean;
   onClose: () => void;
   onStatusUpdated: (status: UpdateStatus) => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', message: string) => void;
@@ -29,6 +30,7 @@ function formatBytes(bytes: number | null): string {
 export function UpdateModal({
   open,
   status,
+  advancedMode = false,
   onClose,
   onStatusUpdated,
   onNotify,
@@ -291,6 +293,23 @@ export function UpdateModal({
                 </div>
               </div>
             </div>
+          ) : !advancedMode ? (
+            status?.updateAvailable && status.portable && latest?.updateDownloadUrl ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#86efac]/25 bg-[#86efac]/[0.06] px-4 py-3">
+                <div className="text-xs text-[#d5d9e0]">
+                  Neue Version <span className="font-mono font-semibold text-[#86efac]">v{latest.version}</span> verfügbar.
+                </div>
+                <button
+                  type="button"
+                  disabled={applying}
+                  onClick={() => void handleApplyUpdate()}
+                  className="flex items-center gap-1.5 rounded-lg bg-[#86efac] px-3.5 py-1.5 text-xs font-semibold text-[#0b1710] transition-colors hover:bg-[#bbf7d0] disabled:opacity-50"
+                >
+                  <ArrowDownToLine className={`h-3.5 w-3.5 ${applying ? 'animate-bounce' : ''}`} />
+                  <span>{applying ? 'Lade Update…' : `Jetzt aktualisieren (v${latest.version})`}</span>
+                </button>
+              </div>
+            ) : null
           ) : latest ? (
             <div className="space-y-3 border-b border-white/[0.07] pb-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -344,7 +363,7 @@ export function UpdateModal({
 
               {status?.updateAvailable && !status.portable && (
                 <p className="text-[11px] leading-relaxed text-[#98a2b3]">
-                  Hinweis: Die 1-Klick-Installation ist in der portablen Windows-Version aktiv (gestartet über <span className="font-mono text-[#d5d9e0]">Cryo-Ops-Start.bat</span>).
+                  Hinweis: Die 1-Klick-Installation ist in der portablen Windows-Version aktiv (gestartet über <span className="font-mono text-[#d5d9e0]">Cryo Ops.exe</span>).
                 </p>
               )}
             </div>
@@ -357,114 +376,118 @@ export function UpdateModal({
             </div>
           )}
 
-          {/* Friend Download Link */}
-          {friendDownloadUrl && (
-            <div className="space-y-1.5 border-b border-white/[0.07] pb-5">
-              <div className="text-[11px] font-medium tracking-[0.08em] text-[#98a2b3] uppercase">
-                Erst-Download-Link zum Teilen (Windows Portable)
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={friendDownloadUrl}
-                  className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0e14] px-3 py-1.5 font-mono text-[11px] text-[#c3cad6] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleCopyFriendLink()}
-                  className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#151921] px-3 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:border-white/[0.2]"
-                >
-                  {copiedLink ? <Check className="h-3.5 w-3.5 text-[#86efac]" /> : <Copy className="h-3.5 w-3.5" />}
-                  <span>{copiedLink ? 'Kopiert' : 'Kopieren'}</span>
-                </button>
-              </div>
-              <p className="text-[11px] text-[#667085]">
-                Zeigt automatisch auf das neueste Release. Keine Node- oder Python-Installation nötig – einfach entpacken und starten.
-              </p>
-            </div>
-          )}
-
-          {/* GitHub Repository Config */}
-          <form onSubmit={(e) => void handleSaveSource(e)} className="space-y-3">
-            <div>
-              <label className="block text-[11px] font-medium tracking-[0.08em] text-[#98a2b3] uppercase">
-                GitHub-Repository für Releases
-              </label>
-              <div className="mt-1.5 flex gap-2">
-                <input
-                  type="text"
-                  value={repoInput}
-                  onChange={(e) => setRepoInput(e.target.value)}
-                  placeholder="z. B. dein-name/cryo-ops"
-                  className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#151921] px-3 py-1.5 font-mono text-xs text-[#f3f5f8] placeholder-[#667085] focus:border-[#93c5fd]/70 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={savingRepo}
-                  className="rounded-lg bg-[#93c5fd] px-3.5 py-1.5 text-xs font-semibold text-[#0c1524] transition-colors hover:bg-[#bfdbfe] disabled:opacity-50"
-                >
-                  {savingRepo ? 'Speichere…' : 'Speichern'}
-                </button>
-              </div>
-            </div>
-
-            {/* Optional Private Repo Token */}
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowTokenSection((v) => !v)}
-                className="flex items-center gap-1.5 text-[11px] text-[#98a2b3] transition-colors hover:text-[#f3f5f8]"
-              >
-                <KeyRound className="h-3.5 w-3.5 text-[#667085]" />
-                <span>
-                  {status?.hasToken
-                    ? 'Privates Repo: Read-Only-Token hinterlegt'
-                    : 'Optional: Token für privates Repository hinterlegen'}
-                </span>
-              </button>
-
-              {showTokenSection && (
-                <div className="mt-2 space-y-2 rounded-lg border border-white/[0.07] bg-[#0b0e14] p-3">
-                  <div className="flex gap-2">
+          {advancedMode && (
+            <>
+              {/* Friend Download Link */}
+              {friendDownloadUrl && (
+                <div className="space-y-1.5 border-b border-white/[0.07] pb-5">
+                  <div className="text-[11px] font-medium tracking-[0.08em] text-[#98a2b3] uppercase">
+                    Erst-Download-Link zum Teilen (Windows Portable)
+                  </div>
+                  <div className="flex items-center gap-2">
                     <input
-                      type="password"
-                      value={tokenInput}
-                      onChange={(e) => setTokenInput(e.target.value)}
-                      placeholder={
-                        status?.hasToken
-                          ? 'Neuen Token eingeben zum Überschreiben…'
-                          : 'github_pat_… (nur Contents: Read-Only)'
-                      }
-                      autoComplete="off"
-                      className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#151921] px-3 py-1.5 font-mono text-xs text-[#f3f5f8] placeholder-[#667085] focus:border-[#93c5fd]/70 focus:outline-none"
+                      type="text"
+                      readOnly
+                      value={friendDownloadUrl}
+                      className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#0b0e14] px-3 py-1.5 font-mono text-[11px] text-[#c3cad6] focus:outline-none"
                     />
-                    {status?.hasToken && (
-                      <button
-                        type="button"
-                        disabled={savingRepo}
-                        onClick={() => void handleClearToken()}
-                        className="rounded-lg border border-[#fda4af]/30 bg-[#fda4af]/[0.08] px-2.5 py-1.5 text-xs text-[#fecdd3] transition-colors hover:bg-[#fda4af]/15"
-                      >
-                        Entfernen
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyFriendLink()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-[#151921] px-3 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:border-white/[0.2]"
+                    >
+                      {copiedLink ? <Check className="h-3.5 w-3.5 text-[#86efac]" /> : <Copy className="h-3.5 w-3.5" />}
+                      <span>{copiedLink ? 'Kopiert' : 'Kopieren'}</span>
+                    </button>
                   </div>
                   <p className="text-[11px] text-[#667085]">
-                    Nur nötig, wenn dein GitHub-Repo auf privat steht. Bleibt lokal gespeichert und wird nicht im Browser angezeigt.
+                    Zeigt automatisch auf das neueste Release. Keine Node- oder Python-Installation nötig – einfach entpacken und starten.
                   </p>
                 </div>
               )}
-            </div>
-          </form>
 
-          {/* Local DB Safety Note */}
-          <div className="flex items-center gap-2 text-[11px] text-[#667085]">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#86efac]/80" />
-            <span>
-              Bei Updates wird nur der Ordner <span className="font-mono text-[#98a2b3]">app/</span> ersetzt – deine lokale Datenbank (<span className="font-mono text-[#98a2b3]">data/</span>) und Logs bleiben unangetastet.
-            </span>
-          </div>
+              {/* GitHub Repository Config */}
+              <form onSubmit={(e) => void handleSaveSource(e)} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-medium tracking-[0.08em] text-[#98a2b3] uppercase">
+                    GitHub-Repository für Releases
+                  </label>
+                  <div className="mt-1.5 flex gap-2">
+                    <input
+                      type="text"
+                      value={repoInput}
+                      onChange={(e) => setRepoInput(e.target.value)}
+                      placeholder="z. B. dein-name/cryo-ops"
+                      className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#151921] px-3 py-1.5 font-mono text-xs text-[#f3f5f8] placeholder-[#667085] focus:border-[#93c5fd]/70 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingRepo}
+                      className="rounded-lg bg-[#93c5fd] px-3.5 py-1.5 text-xs font-semibold text-[#0c1524] transition-colors hover:bg-[#bfdbfe] disabled:opacity-50"
+                    >
+                      {savingRepo ? 'Speichere…' : 'Speichern'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Optional Private Repo Token */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowTokenSection((v) => !v)}
+                    className="flex items-center gap-1.5 text-[11px] text-[#98a2b3] transition-colors hover:text-[#f3f5f8]"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-[#667085]" />
+                    <span>
+                      {status?.hasToken
+                        ? 'Privates Repo: Read-Only-Token hinterlegt'
+                        : 'Optional: Token für privates Repository hinterlegen'}
+                    </span>
+                  </button>
+
+                  {showTokenSection && (
+                    <div className="mt-2 space-y-2 rounded-lg border border-white/[0.07] bg-[#0b0e14] p-3">
+                      <div className="flex gap-2">
+                        <input
+                          type="password"
+                          value={tokenInput}
+                          onChange={(e) => setTokenInput(e.target.value)}
+                          placeholder={
+                            status?.hasToken
+                              ? 'Neuen Token eingeben zum Überschreiben…'
+                              : 'github_pat_… (nur Contents: Read-Only)'
+                          }
+                          autoComplete="off"
+                          className="min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#151921] px-3 py-1.5 font-mono text-xs text-[#f3f5f8] placeholder-[#667085] focus:border-[#93c5fd]/70 focus:outline-none"
+                        />
+                        {status?.hasToken && (
+                          <button
+                            type="button"
+                            disabled={savingRepo}
+                            onClick={() => void handleClearToken()}
+                            className="rounded-lg border border-[#fda4af]/30 bg-[#fda4af]/[0.08] px-2.5 py-1.5 text-xs text-[#fecdd3] transition-colors hover:bg-[#fda4af]/15"
+                          >
+                            Entfernen
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[#667085]">
+                        Nur nötig, wenn dein GitHub-Repo auf privat steht. Bleibt lokal gespeichert und wird nicht im Browser angezeigt.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </form>
+
+              {/* Local DB Safety Note */}
+              <div className="flex items-center gap-2 text-[11px] text-[#667085]">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#86efac]/80" />
+                <span>
+                  Bei Updates wird nur der Ordner <span className="font-mono text-[#98a2b3]">app/</span> ersetzt – deine lokale Datenbank (<span className="font-mono text-[#98a2b3]">data/</span>) und Logs bleiben unangetastet.
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Footer */}
@@ -472,7 +495,7 @@ export function UpdateModal({
           <div className="font-mono text-[11px] text-[#667085] tabular-nums">
             {status?.checkedAt
               ? `Geprüft: ${new Date(status.checkedAt).toLocaleTimeString('de-DE')}`
-              : 'Manuelle Release-Tags (v*)'}
+              : 'Noch nicht geprüft'}
           </div>
           <div className="flex items-center gap-2">
             <button
