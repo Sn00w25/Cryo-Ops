@@ -1,0 +1,389 @@
+import type { LootEntry, SessionItemPrice } from '../../shared/types.ts';
+
+const nfInt = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 0 });
+const nfDec2 = new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export function formatNumber(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return '—';
+  return nfInt.format(Math.round(value));
+}
+
+export function formatIsk(value: number | null | undefined, withDecimals = false): string {
+  if (value == null || Number.isNaN(value)) return '—';
+  return `${withDecimals ? nfDec2.format(value) : nfInt.format(Math.round(value))} ISK`;
+}
+
+export function formatIskCompact(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) return `${nfDec2.format(value / 1_000_000_000)} B`;
+  if (abs >= 1_000_000) return `${nfDec2.format(value / 1_000_000)} M`;
+  if (abs >= 1_000) return `${nfDec2.format(value / 1_000)} K`;
+  return nfDec2.format(value);
+}
+
+export function formatIskShort(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) return `${nfDec2.format(value / 1_000_000_000)} B`;
+  if (abs >= 1_000_000) return `${nfDec2.format(value / 1_000_000)} M`;
+  if (abs >= 1_000) return `${nfDec2.format(value / 1_000)} K`;
+  return nfDec2.format(value);
+}
+
+const STATION_ABBR: Array<[RegExp, string]> = [
+  [/\bAssembly Plant\b/gi, 'AP'],
+  [/\bBureau\b/gi, 'Bur.'],
+  [/\bBusiness Tribunal\b/gi, 'Trib.'],
+  [/\bAcademy\b/gi, 'Acad.'],
+  [/\bRepository\b/gi, 'Repo.'],
+  [/\bRefinery\b/gi, 'Ref.'],
+  [/\bFoundry\b/gi, 'Fnd.'],
+  [/\bLogistics Support\b/gi, 'Log.'],
+  [/\bTrading Post\b/gi, 'TP'],
+  [/\bWarehouse\b/gi, 'WH'],
+  [/\bFactory\b/gi, 'Fact.'],
+  [/\bTesting Facilities\b/gi, 'Test'],
+  [/\bStorage\b/gi, 'Stor.'],
+  [/\bBiotech Research Center\b/gi, 'BRC'],
+  [/\bLaw School\b/gi, 'Law'],
+  [/\bDevelopment Studio\b/gi, 'Dev.'],
+  [/\bTreasury\b/gi, 'Treas.'],
+  [/\bAdministrative\b/gi, 'Admin'],
+  [/\bInformation Center\b/gi, 'Info'],
+  [/\bDistribution Center\b/gi, 'DC'],
+];
+
+export function shortenStationName(name: string): string {
+  const playerMatch = name.match(/^Player Structure #(\d+)$/i);
+  if (playerMatch) {
+    const id = playerMatch[1];
+    return `Struktur #${id.slice(-4)}`;
+  }
+  const stationIdMatch = name.match(/^Station #(\d+)$/i);
+  if (stationIdMatch) {
+    const id = stationIdMatch[1];
+    return `Station #${id.slice(-4)}`;
+  }
+
+  // Collapse "System IV - Moon 4 - Corp Station Name" -> "System IV-4 · Corp Station"
+  let short = name.replace(/\s*\([^)]*\)\s*/g, ' ').trim();
+  const moonMatch = short.match(/^(.+?)\s*-\s*Moon\s+(\d+)\s*-\s*(.+)$/i);
+  if (moonMatch) {
+    short = `${moonMatch[1].trim()}-${moonMatch[2]} · ${moonMatch[3].trim()}`;
+  } else {
+    short = short.replace(/\s+-\s+/, ' · ');
+  }
+
+  for (const [pattern, replacement] of STATION_ABBR) {
+    short = short.replace(pattern, replacement);
+  }
+  return short.replace(/\s{2,}/g, ' ').trim();
+}
+
+// Standard EVE Online security status color scale (rounded to 1 decimal place)
+export function getEveSecColorClass(sec: number | null): string {
+  if (sec == null || Number.isNaN(sec)) return 'text-[#6b7280]';
+  const rounded = Math.round(sec * 10) / 10;
+  if (rounded >= 1.0) return 'text-[#2FEFEF]';
+  if (rounded >= 0.9) return 'text-[#48F0C0]';
+  if (rounded >= 0.8) return 'text-[#00EF47]';
+  if (rounded >= 0.7) return 'text-[#00F000]';
+  if (rounded >= 0.6) return 'text-[#8FEF2F]';
+  if (rounded >= 0.5) return 'text-[#EFEF00]';
+  if (rounded >= 0.4) return 'text-[#D77700]';
+  if (rounded >= 0.3) return 'text-[#F06000]';
+  if (rounded >= 0.2) return 'text-[#F04800]';
+  if (rounded >= 0.1) return 'text-[#D73000]';
+  return 'text-[#F00000]';
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('de-DE', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatShortDate(dateStr: string): string {
+  const parts = dateStr.split('-');
+  if (parts.length !== 3) return dateStr;
+  return `${parts[2]}.${parts[1]}.`;
+}
+
+export function getInitials(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+export interface PilotOreLine {
+  itemName: string;
+  typeId: number | null;
+  quantity: number;
+  unitBasePrice: number | null;
+  unitPayoutPrice: number | null;
+  totalPayout: number | null;
+  priceSource: SessionItemPrice['source'];
+  isCompressed: boolean;
+  priceItemName: string;
+}
+
+export interface PilotPayoutCard {
+  characterName: string;
+  characterId: number | null;
+  items: PilotOreLine[];
+  totalPayout: number;
+  hasMissingPrice: boolean;
+}
+
+export interface SummaryOreRow {
+  itemName: string;
+  typeId: number | null;
+  itemGroup: string;
+  quantity: number;
+  unitBasePrice: number | null;
+  unitPayoutPrice: number | null;
+  totalPayout: number | null;
+  priceSource: SessionItemPrice['source'];
+  isCompressed: boolean;
+  canCompress: boolean;
+  priceItemName: string;
+}
+
+export function canUseCompressedPrice(itemName: string): boolean {
+  const trimmed = itemName.trim();
+  if (!trimmed) return false;
+  if (/^batch compressed\b/i.test(trimmed)) return false;
+  if (/^compressed\b/i.test(trimmed)) return false;
+  return true;
+}
+
+export function getPilotItemKey(characterName: string, itemName: string): string {
+  return `${characterName}||${itemName}`;
+}
+
+export function extractCompressedBaseItem(entry: string): string {
+  const idx = entry.indexOf('||');
+  return idx >= 0 ? entry.slice(idx + 2) : entry;
+}
+
+/**
+ * EVE Fleet Loot History exports contain cumulative absolute totals per
+ * (Character, Item Type) at the moment of export rather than deltas.
+ * Keep only the newest snapshot per pair (higher quantity breaks same-minute ties)
+ * while preserving fallback metadata (characterId, typeId, itemGroup).
+ */
+export function pickLatestLootEntries(entries: LootEntry[]): LootEntry[] {
+  const byPilot = new Map<string, Map<string, LootEntry>>();
+
+  for (const e of entries) {
+    let items = byPilot.get(e.characterName);
+    if (!items) {
+      items = new Map();
+      byPilot.set(e.characterName, items);
+    }
+
+    const prev = items.get(e.itemName);
+    if (!prev) {
+      items.set(e.itemName, { ...e });
+      continue;
+    }
+
+    const curTs = (e.timestamp ?? '').trim();
+    const prevTs = (prev.timestamp ?? '').trim();
+    const isNewer = curTs > prevTs || (curTs === prevTs && e.quantity > prev.quantity);
+
+    if (isNewer) {
+      items.set(e.itemName, {
+        ...e,
+        characterId: e.characterId ?? prev.characterId,
+        typeId: e.typeId ?? prev.typeId,
+        itemGroup: e.itemGroup || prev.itemGroup,
+      });
+    } else {
+      if (!prev.characterId && e.characterId) prev.characterId = e.characterId;
+      if (!prev.typeId && e.typeId) prev.typeId = e.typeId;
+      if (!prev.itemGroup && e.itemGroup) prev.itemGroup = e.itemGroup;
+    }
+  }
+
+  const latest: LootEntry[] = [];
+  for (const items of byPilot.values()) {
+    for (const entry of items.values()) {
+      latest.push(entry);
+    }
+  }
+  return latest;
+}
+
+export function computeFleetPayouts(
+  entries: LootEntry[],
+  prices: Record<string, SessionItemPrice>,
+  payoutRate: number,
+  compressedPrices: Record<string, SessionItemPrice> = {},
+  compressedItems: string[] = [],
+): {
+  pilots: PilotPayoutCard[];
+  summary: SummaryOreRow[];
+  grandTotal: number;
+  missingPriceItems: string[];
+} {
+  const factor = payoutRate / 100;
+  const compressedSet = new Set(compressedItems);
+
+  const pickPrice = (characterName: string, itemName: string) => {
+    const canComp = canUseCompressedPrice(itemName);
+    const useComp = canComp && compressedSet.has(getPilotItemKey(characterName, itemName));
+    if (useComp) {
+      return {
+        isCompressed: true,
+        canCompress: true,
+        priceItemName: `Compressed ${itemName}`,
+        info: compressedPrices[itemName],
+      };
+    }
+    return {
+      isCompressed: false,
+      canCompress: canComp,
+      priceItemName: itemName,
+      info: prices[itemName],
+    };
+  };
+
+  const pilotMap = new Map<
+    string,
+    { characterId: number | null; items: Map<string, { quantity: number; typeId: number | null; itemGroup: string }> }
+  >();
+
+  for (const e of pickLatestLootEntries(entries)) {
+    let p = pilotMap.get(e.characterName);
+    if (!p) {
+      p = { characterId: e.characterId, items: new Map() };
+      pilotMap.set(e.characterName, p);
+    }
+    if (!p.characterId && e.characterId) p.characterId = e.characterId;
+
+    p.items.set(e.itemName, { quantity: e.quantity, typeId: e.typeId, itemGroup: e.itemGroup });
+  }
+
+  const missingSet = new Set<string>();
+  const summaryAcc = new Map<
+    string,
+    {
+      itemName: string;
+      typeId: number | null;
+      itemGroup: string;
+      quantity: number;
+      unitBasePrice: number | null;
+      unitPayoutPrice: number | null;
+      totalPayout: number | null;
+      priceSource: SessionItemPrice['source'];
+      isCompressed: boolean;
+      canCompress: boolean;
+      priceItemName: string;
+    }
+  >();
+
+  const pilots: PilotPayoutCard[] = Array.from(pilotMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0], 'de'))
+    .map(([characterName, data]) => {
+      let totalPayout = 0;
+      let hasMissingPrice = false;
+      const items: PilotOreLine[] = Array.from(data.items.entries())
+        .sort((a, b) => a[0].localeCompare(b[0], 'de'))
+        .map(([itemName, info]) => {
+          const picked = pickPrice(characterName, itemName);
+          const pInfo = picked.info;
+          const unitBase = pInfo?.unitPrice ?? null;
+          const unitPayout = unitBase != null ? unitBase * factor : null;
+          const rowTotal = unitPayout != null ? unitPayout * info.quantity : null;
+          const resolvedTypeId = (picked.isCompressed ? pInfo?.typeId : info.typeId ?? pInfo?.typeId) ?? null;
+
+          if (rowTotal != null) {
+            totalPayout += rowTotal;
+          } else {
+            hasMissingPrice = true;
+            missingSet.add(picked.priceItemName);
+          }
+
+          const existingSum = summaryAcc.get(picked.priceItemName);
+          if (existingSum) {
+            existingSum.quantity += info.quantity;
+            if (rowTotal != null) {
+              existingSum.totalPayout = (existingSum.totalPayout ?? 0) + rowTotal;
+            }
+          } else {
+            summaryAcc.set(picked.priceItemName, {
+              itemName: picked.priceItemName,
+              typeId: resolvedTypeId,
+              itemGroup: info.itemGroup,
+              quantity: info.quantity,
+              unitBasePrice: unitBase,
+              unitPayoutPrice: unitPayout,
+              totalPayout: rowTotal,
+              priceSource: pInfo?.source ?? 'none',
+              isCompressed: picked.isCompressed,
+              canCompress: picked.canCompress,
+              priceItemName: picked.priceItemName,
+            });
+          }
+
+          return {
+            itemName,
+            typeId: resolvedTypeId,
+            quantity: info.quantity,
+            unitBasePrice: unitBase,
+            unitPayoutPrice: unitPayout,
+            totalPayout: rowTotal,
+            priceSource: pInfo?.source ?? 'none',
+            isCompressed: picked.isCompressed,
+            priceItemName: picked.priceItemName,
+          };
+        });
+      return {
+        characterName,
+        characterId: data.characterId,
+        items,
+        totalPayout,
+        hasMissingPrice,
+      };
+    });
+
+  const summary: SummaryOreRow[] = Array.from(summaryAcc.values()).sort((a, b) =>
+    a.itemName.localeCompare(b.itemName, 'de'),
+  );
+
+  const grandTotal = summary.reduce((acc, r) => acc + (r.totalPayout ?? 0), 0);
+  return {
+    pilots,
+    summary,
+    grandTotal,
+    missingPriceItems: Array.from(missingSet),
+  };
+}
+
+export function exportCsv(filename: string, headers: string[], rows: Array<Array<string | number>>): void {
+  const esc = (v: string | number) => {
+    const s = String(v);
+    if (/[;"\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+    return s;
+  };
+  const csv = '\uFEFF' + [headers.map(esc).join(';'), ...rows.map((r) => r.map(esc).join(';'))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}

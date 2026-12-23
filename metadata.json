@@ -1,0 +1,6 @@
+{
+  "name": "EVE Fleet Loot & Market",
+  "description": "Lokales Dashboard zur Verwaltung von EVE Online Fleet-Sessions, Payout-Reports, automatischer Log-Archivierung und lokaler ESI-Marktpreisdatenbank.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

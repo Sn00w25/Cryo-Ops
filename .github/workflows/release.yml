@@ -1,0 +1,129 @@
+name: Cryo Ops Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release-Version (z. B. v1.0.0 oder v1.1.0)'
+        required: true
+        type: string
+      notes:
+        description: 'Kurze Beschreibung der Änderungen (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      NODE_PORTABLE_VERSION: '22.14.0'
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Release-Tag bestimmen und prüfen
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW="$INPUT_VERSION"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          RAW="${RAW#v}"
+          if ! printf '%s' "$RAW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Ungültige Version: $RAW (erwartet z. B. v1.0.0)"
+            exit 1
+          fi
+          echo "version=$RAW" >> "$GITHUB_OUTPUT"
+          echo "tag=v$RAW" >> "$GITHUB_OUTPUT"
+
+      - name: Node.js 22 einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Abhängigkeiten installieren
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Cryo Ops Portable-App bauen
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: npm run build:portable
+
+      - name: Update-Archiv erstellen (Cryo-Ops-Update.zip)
+        run: |
+          mkdir -p release-assets
+          (cd portable-build/app && zip -9 -r ../../release-assets/Cryo-Ops-Update.zip server.cjs version.json dist)
+
+      - name: Portable Node.js Windows x64 herunterladen & SHA-256 prüfen
+        run: |
+          NODE_ZIP="node-v${NODE_PORTABLE_VERSION}-win-x64.zip"
+          curl -fsSL "https://nodejs.org/dist/v${NODE_PORTABLE_VERSION}/${NODE_ZIP}" -o "/tmp/${NODE_ZIP}"
+          curl -fsSL "https://nodejs.org/dist/v${NODE_PORTABLE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt
+          EXPECTED="$(grep "  ${NODE_ZIP}$" /tmp/SHASUMS256.txt | awk '{print $1}')"
+          ACTUAL="$(sha256sum "/tmp/${NODE_ZIP}" | awk '{print $1}')"
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "SHA-256 Prüfsumme für ${NODE_ZIP} stimmt nicht überein!"
+            exit 1
+          fi
+          mkdir -p portable-build/runtime
+          unzip -j "/tmp/${NODE_ZIP}" "node-v${NODE_PORTABLE_VERSION}-win-x64/node.exe" -d portable-build/runtime
+
+      - name: Windows-Portable-Paket erstellen (Cryo-Ops-Windows-Portable.zip)
+        run: |
+          rm -rf /tmp/cryo-stage
+          mkdir -p "/tmp/cryo-stage/Cryo Ops"
+          cp -r portable-build/* "/tmp/cryo-stage/Cryo Ops/"
+          (cd /tmp/cryo-stage && zip -9 -r "${GITHUB_WORKSPACE}/release-assets/Cryo-Ops-Windows-Portable.zip" "Cryo Ops")
+          ls -lh release-assets/
+
+      - name: GitHub Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CUSTOM_NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          NOTES_FILE=/tmp/release-notes.md
+          {
+            echo "## Cryo Ops ${TAG}"
+            echo ""
+            if [ -n "$CUSTOM_NOTES" ]; then
+              echo "$CUSTOM_NOTES"
+              echo ""
+            fi
+            echo "### Erstinstallation (Windows 11/10 64-Bit – keine Zusatzsoftware nötig)"
+            echo "1. **\`Cryo-Ops-Windows-Portable.zip\`** herunterladen und an einem beliebigen Ort entpacken."
+            echo "2. **\`Cryo-Ops-Start.bat\`** per Doppelklick starten."
+            echo ""
+            echo "### Bereits installiert?"
+            echo "Einfach in Cryo Ops oben rechts auf **Update ${TAG}** klicken – lokale Preisdatenbank (\`data/\`) und Logs bleiben erhalten."
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/Cryo-Ops-Windows-Portable.zip release-assets/Cryo-Ops-Update.zip --clobber
+            gh release edit "$TAG" --title "Cryo Ops ${TAG}" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" \
+              release-assets/Cryo-Ops-Windows-Portable.zip \
+              release-assets/Cryo-Ops-Update.zip \
+              --title "Cryo Ops ${TAG}" \
+              --notes-file "$NOTES_FILE"
+          fi
