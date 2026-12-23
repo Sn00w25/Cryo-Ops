@@ -27,7 +27,7 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Release-Tag bestimmen und prüfen
         id: meta
@@ -49,16 +49,16 @@ jobs:
           echo "tag=v$RAW" >> "$GITHUB_OUTPUT"
 
       - name: Node.js 22 einrichten
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
       - name: Abhängigkeiten installieren
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
+            npm ci --legacy-peer-deps --no-audit --no-fund
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
       - name: Cryo Ops Portable-App bauen
@@ -124,6 +124,7 @@ jobs:
             gh release create "$TAG" \
               release-assets/Cryo-Ops-Windows-Portable.zip \
               release-assets/Cryo-Ops-Update.zip \
+              --target "${GITHUB_SHA}" \
               --title "Cryo Ops ${TAG}" \
               --notes-file "$NOTES_FILE"
           fi
