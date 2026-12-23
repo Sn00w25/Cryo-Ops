@@ -2,6 +2,7 @@ import type { FleetSession } from '../../shared/types.ts';
 import {
   formatDateTime,
   formatIsk,
+  formatIskCompactWithUnit,
   formatNumber,
   getInitials,
   type PilotPayoutCard,
@@ -305,6 +306,7 @@ export async function exportPayoutReportImage({
       ctx.stroke();
 
       // Item rows
+      const maxValWidth = valColX - qtyColX - 18;
       let ry = thY + tableHeaderH;
       pilot.items.forEach((item, idx) => {
         const midY = ry + itemRowH / 2;
@@ -315,19 +317,32 @@ export async function exportPayoutReportImage({
           drawOreFallback(ctx, innerLeft, midY - 9, 18);
         }
 
+        const qtyText = formatNumber(item.quantity);
+        ctx.font = `400 13px ${FONT_MONO}`;
+        const qtyWidth = ctx.measureText(qtyText).width;
+
+        const fullValText = formatIsk(item.totalPayout);
+        const valText =
+          item.totalPayout != null &&
+          Math.abs(item.totalPayout) >= 1000 &&
+          ctx.measureText(fullValText).width > maxValWidth
+            ? formatIskCompactWithUnit(item.totalPayout)
+            : fullValText;
+
         const label = item.isCompressed ? `${item.itemName} [C]` : item.itemName;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = COLORS.textBody;
         ctx.font = `400 13px ${FONT_SANS}`;
-        ctx.fillText(fitText(ctx, label, qtyColX - innerLeft - 102), innerLeft + 26, midY);
+        const maxLabelW = Math.max(80, qtyColX - qtyWidth - innerLeft - 42);
+        ctx.fillText(fitText(ctx, label, maxLabelW), innerLeft + 26, midY);
 
         ctx.textAlign = 'right';
         ctx.font = `400 13px ${FONT_MONO}`;
-        ctx.fillText(formatNumber(item.quantity), qtyColX, midY);
+        ctx.fillText(qtyText, qtyColX, midY);
 
         ctx.fillStyle = COLORS.textPrimary;
-        ctx.fillText(formatIsk(item.totalPayout), valColX, midY);
+        ctx.fillText(valText, valColX, midY);
 
         if (idx < pilot.items.length - 1) {
           ctx.strokeStyle = COLORS.rowBorder;

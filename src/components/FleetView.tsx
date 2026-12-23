@@ -11,11 +11,11 @@ import {
 } from 'lucide-react';
 import type { FleetSession, RegionInfo, SessionDetail } from '../../shared/types.ts';
 import {
-  canUseCompressedPrice,
   computeFleetPayouts,
   exportCsv,
   formatDateTime,
   formatIsk,
+  formatIskCompactWithUnit,
   formatNumber,
   getInitials,
   getPilotItemKey,
@@ -31,7 +31,7 @@ interface FleetViewProps {
   syncRunning: boolean;
   onUpdateSession: (
     id: string,
-    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems'>>,
+    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
   ) => void;
   onRequestDelete: (session: FleetSession) => void;
   onResolveAndFetchPrices: (session: FleetSession) => void;
@@ -79,6 +79,21 @@ function OreIcon({ typeId, name }: { typeId: number | null; name: string }) {
   );
 }
 
+let measureCtxCache: CanvasRenderingContext2D | null = null;
+function measureTextPx(text: string, font: string): number {
+  if (typeof document === 'undefined') return text.length * 8;
+  if (!measureCtxCache) {
+    measureCtxCache = document.createElement('canvas').getContext('2d');
+  }
+  if (!measureCtxCache) return text.length * 8;
+  measureCtxCache.font = font;
+  return measureCtxCache.measureText(text).width;
+}
+
+const PILOT_MONO_FONT = '400 13px "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace';
+const PILOT_TOTAL_FONT = '700 18px "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace';
+const PILOT_SANS_FONT = '400 13px "Manrope", system-ui, -apple-system, sans-serif';
+
 export function FleetView({
   detail,
   regions,
@@ -95,15 +110,36 @@ export function FleetView({
   const [editingRate, setEditingRate] = useState(false);
   const [rateDraft, setRateDraft] = useState('');
   const [exportingImage, setExportingImage] = useState(false);
-  const [excludedPilots, setExcludedPilots] = useState<Set<string>>(() => new Set());
+  const [excludedPilotItems, setExcludedPilotItems] = useState<Set<string>>(() => new Set());
+  const [pilotCardInnerWidth, setPilotCardInnerWidth] = useState<number>(520);
+  const pilotGridRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const hubRegions = useMemo(() => regions.filter((r) => r.isHub), [regions]);
   const sessionId = detail?.session.id ?? null;
 
   useEffect(() => {
-    setExcludedPilots(new Set());
+    setExcludedPilotItems(new Set());
   }, [sessionId]);
+
+  // Track actual pilot card inner width so ISK values only compact to K/M/B when needed to prevent collision with Menge
+  useEffect(() => {
+    const gridEl = pilotGridRef.current;
+    if (!gridEl) return;
+    const updateWidth = () => {
+      const firstCard = gridEl.querySelector('article');
+      if (firstCard) {
+        // Subtract card horizontal padding (p-5 => 40px)
+        const inner = Math.max(240, firstCard.clientWidth - 40);
+        setPilotCardInnerWidth(inner);
+      }
+    };
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(gridEl);
+    return () => ro.disconnect();
+  }, [subView, detail?.entries.length]);
 
   const computed = useMemo(() => {
     if (!detail) return null;
@@ -113,43 +149,100 @@ export function FleetView({
       detail.session.payoutRate,
       detail.compressedPrices ?? {},
       detail.session.compressedItems ?? [],
+      Boolean(detail.session.autoCompress),
     );
   }, [detail]);
 
   const exportComputed = useMemo(() => {
     if (!detail) return null;
-    if (excludedPilots.size === 0) return computed;
-    const selectedEntries = detail.entries.filter((e) => !excludedPilots.has(e.characterName));
+    if (excludedPilotItems.size === 0) return computed;
+    const selectedEntries = detail.entries.filter(
+      (e) => !excludedPilotItems.has(getPilotItemKey(e.characterName, e.itemName)),
+    );
     return computeFleetPayouts(
       selectedEntries,
       detail.prices,
       detail.session.payoutRate,
       detail.compressedPrices ?? {},
       detail.session.compressedItems ?? [],
+      Boolean(detail.session.autoCompress),
     );
-  }, [detail, computed, excludedPilots]);
+  }, [detail, computed, excludedPilotItems]);
+
+  const allItemKeys = useMemo(() => {
+    if (!computed) return [] as string[];
+    const keys: string[] = [];
+    for (const p of computed.pilots) {
+      for (const item of p.items) {
+        keys.push(getPilotItemKey(p.characterName, item.itemName));
+      }
+    }
+    return keys;
+  }, [computed]);
+
+  const pilotItemKeysMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    if (!computed) return map;
+    for (const p of computed.pilots) {
+      map.set(
+        p.characterName,
+        p.items.map((item) => getPilotItemKey(p.characterName, item.itemName)),
+      );
+    }
+    return map;
+  }, [computed]);
 
   const allPilotNames = useMemo(
     () => computed?.pilots.map((p) => p.characterName) ?? [],
     [computed],
   );
-  const selectedPilotCount = useMemo(
-    () => allPilotNames.filter((n) => !excludedPilots.has(n)).length,
-    [allPilotNames, excludedPilots],
+  const selectedItemCount = useMemo(
+    () => allItemKeys.filter((k) => !excludedPilotItems.has(k)).length,
+    [allItemKeys, excludedPilotItems],
   );
-  const allSelected = allPilotNames.length > 0 && selectedPilotCount === allPilotNames.length;
-  const hasPartialSelection = selectedPilotCount > 0 && selectedPilotCount < allPilotNames.length;
+  const selectedPilotCount = useMemo(
+    () =>
+      allPilotNames.filter((name) => {
+        const keys = pilotItemKeysMap.get(name) ?? [];
+        return keys.some((k) => !excludedPilotItems.has(k));
+      }).length,
+    [allPilotNames, pilotItemKeysMap, excludedPilotItems],
+  );
+  const allSelected = allItemKeys.length > 0 && selectedItemCount === allItemKeys.length;
+  const hasPartialSelection = selectedItemCount > 0 && selectedItemCount < allItemKeys.length;
+
+  const compressedItemTypeCount = useMemo(() => {
+    if (!computed) return 0;
+    return computed.summary.filter((r) => r.isCompressed).length;
+  }, [computed]);
 
   const togglePilot = (name: string) => {
-    setExcludedPilots((prev) => {
+    const keys = pilotItemKeysMap.get(name) ?? [];
+    if (keys.length === 0) return;
+    setExcludedPilotItems((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      const anySelected = keys.some((k) => !next.has(k));
+      if (anySelected) {
+        for (const k of keys) next.add(k);
+      } else {
+        for (const k of keys) next.delete(k);
+      }
       return next;
     });
   };
-  const selectAllPilots = () => setExcludedPilots(new Set());
-  const selectNoPilots = () => setExcludedPilots(new Set(allPilotNames));
+
+  const togglePilotItem = (characterName: string, itemName: string) => {
+    const key = getPilotItemKey(characterName, itemName);
+    setExcludedPilotItems((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectAllItems = () => setExcludedPilotItems(new Set());
+  const selectNoItems = () => setExcludedPilotItems(new Set(allItemKeys));
 
   const filteredPilots = useMemo(() => {
     if (!computed) return [];
@@ -210,7 +303,7 @@ export function FleetView({
   const isFrozen = session.status === 'archived';
 
   const handleExportCsv = () => {
-    if (!exportComputed || selectedPilotCount === 0) return;
+    if (!exportComputed || selectedItemCount === 0) return;
     const suffix = hasPartialSelection ? '_auswahl' : '';
     if (subView === 'payout') {
       const rows = exportComputed.summary.map((r) => [
@@ -222,23 +315,26 @@ export function FleetView({
       exportCsv(`${session.name}${suffix}_payout.csv`, ['Erz / Item', 'Menge', 'Auszahlung pro Stück', 'Auszahlung ISK'], rows);
     } else if (subView === 'matrix') {
       const rows = matrixData.rows
-        .filter((r) => !excludedPilots.has(r.pilot))
-        .map((r) => [
-          r.pilot,
-          ...matrixData.ores.map((o) => r.totals[o] ?? 0),
-          r.sum,
-        ]);
+        .map((r) => {
+          const selectedTotals = matrixData.ores.map((o) =>
+            excludedPilotItems.has(getPilotItemKey(r.pilot, o)) ? 0 : (r.totals[o] ?? 0),
+          );
+          const sum = selectedTotals.reduce((a, b) => a + b, 0);
+          return { pilot: r.pilot, selectedTotals, sum };
+        })
+        .filter((r) => r.sum > 0)
+        .map((r) => [r.pilot, ...r.selectedTotals, r.sum]);
       exportCsv(`${session.name}${suffix}_matrix.csv`, ['Pilot', ...matrixData.ores, 'Gesamtmenge'], rows);
     } else {
       const rows = filteredRaw
-        .filter((e) => !excludedPilots.has(e.characterName))
+        .filter((e) => !excludedPilotItems.has(getPilotItemKey(e.characterName, e.itemName)))
         .map((e) => [e.timestamp, e.characterName, e.itemName, e.quantity, e.itemGroup, e.sourceFile]);
       exportCsv(`${session.name}${suffix}_log.csv`, ['Zeit', 'Pilot', 'Item', 'Menge', 'Gruppe', 'Datei'], rows);
     }
   };
 
   const handleExportImage = async () => {
-    if (!exportComputed || selectedPilotCount === 0) return;
+    if (!exportComputed || selectedItemCount === 0) return;
     setExportingImage(true);
     try {
       await exportPayoutReportImage({
@@ -443,22 +539,22 @@ export function FleetView({
             <button
               type="button"
               onClick={handleExportCsv}
-              disabled={detail.entries.length === 0 || selectedPilotCount === 0}
-              title={selectedPilotCount === 0 ? 'Mindestens einen Pilot auswählen' : `CSV für ${selectedPilotCount} von ${allPilotNames.length} Pilot(en) exportieren`}
+              disabled={detail.entries.length === 0 || selectedItemCount === 0}
+              title={selectedItemCount === 0 ? 'Mindestens ein Item auswählen' : `CSV für ${selectedItemCount} von ${allItemKeys.length} Item(s) (${selectedPilotCount} Pilot(en)) exportieren`}
               className="btn-modern flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#f3f5f8] disabled:opacity-40 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              <span>CSV{hasPartialSelection ? ` (${selectedPilotCount})` : ''}</span>
+              <span>CSV{hasPartialSelection ? ` (${selectedItemCount})` : ''}</span>
             </button>
             <button
               type="button"
               onClick={() => void handleExportImage()}
-              disabled={detail.entries.length === 0 || exportingImage || selectedPilotCount === 0}
-              title={selectedPilotCount === 0 ? 'Mindestens einen Pilot auswählen' : `PNG-Report für ${selectedPilotCount} von ${allPilotNames.length} Pilot(en) exportieren`}
+              disabled={detail.entries.length === 0 || exportingImage || selectedItemCount === 0}
+              title={selectedItemCount === 0 ? 'Mindestens ein Item auswählen' : `PNG-Report für ${selectedItemCount} von ${allItemKeys.length} Item(s) (${selectedPilotCount} Pilot(en)) exportieren`}
               className="btn-modern flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#f3f5f8] disabled:opacity-40 whitespace-nowrap"
             >
               <ImageDown className="h-3.5 w-3.5" />
-              <span>{exportingImage ? 'Erstelle…' : `PNG${hasPartialSelection ? ` (${selectedPilotCount})` : ''}`}</span>
+              <span>{exportingImage ? 'Erstelle…' : `PNG${hasPartialSelection ? ` (${selectedItemCount})` : ''}`}</span>
             </button>
             <button
               type="button"
@@ -530,46 +626,127 @@ export function FleetView({
           </div>
         ) : subView === 'payout' ? (
           <>
-            {/* Pilot selection bar */}
+            {/* Settings & Export Selection Bar above Pilots */}
             {allPilotNames.length > 0 && (
-              <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#12151b]/70 px-4 py-2 text-xs">
-                <span className="font-mono text-[11px] tracking-[0.06em] text-[#98a2b3] tabular-nums">
-                  Export-Auswahl:{' '}
-                  <span className={selectedPilotCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
-                    {selectedPilotCount} / {allPilotNames.length}
-                  </span>{' '}
-                  Piloten
-                </span>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={selectAllPilots}
-                    disabled={allSelected}
-                    className="font-medium text-[#93c5fd] transition-colors hover:text-[#bfdbfe] disabled:cursor-default disabled:text-[#667085]"
-                  >
-                    Alle
-                  </button>
-                  <button
-                    type="button"
-                    onClick={selectNoPilots}
-                    disabled={selectedPilotCount === 0}
-                    className="font-medium text-[#98a2b3] transition-colors hover:text-[#f3f5f8] disabled:cursor-default disabled:text-[#667085]"
-                  >
-                    Keine
-                  </button>
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-[#12151b]/70 px-4 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-4">
+                  <span className="font-mono text-[11px] tracking-[0.06em] text-[#98a2b3] tabular-nums">
+                    Export-Auswahl:{' '}
+                    <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
+                      {selectedPilotCount} / {allPilotNames.length}
+                    </span>{' '}
+                    Piloten ·{' '}
+                    <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
+                      {selectedItemCount} / {allItemKeys.length}
+                    </span>{' '}
+                    Items
+                  </span>
+                  <div className="flex items-center gap-3 border-l border-white/[0.08] pl-4">
+                    <button
+                      type="button"
+                      onClick={selectAllItems}
+                      disabled={allSelected}
+                      className="font-medium text-[#93c5fd] transition-colors hover:text-[#bfdbfe] disabled:cursor-default disabled:text-[#667085]"
+                    >
+                      Alle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={selectNoItems}
+                      disabled={selectedItemCount === 0}
+                      className="font-medium text-[#98a2b3] transition-colors hover:text-[#f3f5f8] disabled:cursor-default disabled:text-[#667085]"
+                    >
+                      Keine
+                    </button>
+                  </div>
                 </div>
+
+                <label
+                  className={`flex items-center gap-2 select-none ${
+                    isFrozen ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                  }`}
+                  title={
+                    isFrozen
+                      ? 'Session ist eingefroren – erst entsperren'
+                      : 'Verwendet automatisch den Compressed-Preis für alle Items, die in EVE komprimiert werden können (ignoriert Batch Compressed)'
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(session.autoCompress)}
+                    disabled={isFrozen}
+                    onChange={() =>
+                      onUpdateSession(session.id, { autoCompress: !session.autoCompress })
+                    }
+                    className="h-3.5 w-3.5 cursor-pointer accent-[#c4b5fd] disabled:cursor-not-allowed"
+                  />
+                  <span className="font-medium text-[#d5d9e0]">
+                    Compressed (alle komprimierbaren Items)
+                  </span>
+                  {session.autoCompress && compressedItemTypeCount > 0 && (
+                    <span className="font-mono text-[10px] text-[#c4b5fd] tabular-nums">
+                      ({compressedItemTypeCount} aktiv)
+                    </span>
+                  )}
+                </label>
               </div>
             )}
 
             {/* 2-Column Pilot Payout Cards Grid */}
-            <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+            <div ref={pilotGridRef} className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
               {filteredPilots.map((pilot) => {
-                const isSelected = !excludedPilots.has(pilot.characterName);
+                const pilotKeys = pilotItemKeysMap.get(pilot.characterName) ?? [];
+                const pilotSelectedCount = pilotKeys.filter((k) => !excludedPilotItems.has(k)).length;
+                const isAllPilotSelected = pilotKeys.length > 0 && pilotSelectedCount === pilotKeys.length;
+                const isPartialPilotSelected = pilotSelectedCount > 0 && pilotSelectedCount < pilotKeys.length;
+                const isPilotActive = pilotSelectedCount > 0;
+
+                // Compute pilot's displayed payout from checked items only
+                let selectedPilotPayout = 0;
+                let selectedHasMissingPrice = false;
+                for (const item of pilot.items) {
+                  const key = getPilotItemKey(pilot.characterName, item.itemName);
+                  if (excludedPilotItems.has(key)) continue;
+                  if (item.totalPayout != null) selectedPilotPayout += item.totalPayout;
+                  else selectedHasMissingPrice = true;
+                }
+
+                // Determine column widths for this pilot card so Wert only abbreviates to K/M/B when it would otherwise collide with Menge
+                const maxQtyWidth = pilot.items.reduce(
+                  (max, item) => Math.max(max, measureTextPx(formatNumber(item.quantity), PILOT_MONO_FONT)),
+                  48,
+                );
+                const minItemColWidth = Math.min(
+                  pilotCardInnerWidth * 0.46,
+                  Math.max(
+                    130,
+                    pilot.items.reduce((max, item) => {
+                      const labelW = measureTextPx(item.itemName, PILOT_SANS_FONT) + (item.isCompressed ? 28 : 0) + 28;
+                      return Math.max(max, Math.min(labelW, 210));
+                    }, 130),
+                  ),
+                );
+                const availableValWidth = Math.max(76, pilotCardInnerWidth - 36 - minItemColWidth - maxQtyWidth - 32);
+
+                const fullPilotTotalText =
+                  !isPilotActive
+                    ? formatIsk(0)
+                    : selectedHasMissingPrice && selectedPilotPayout === 0
+                      ? '—'
+                      : formatIsk(selectedPilotPayout);
+                const shouldCompactPilotTotal =
+                  isPilotActive &&
+                  !(selectedHasMissingPrice && selectedPilotPayout === 0) &&
+                  measureTextPx(fullPilotTotalText, PILOT_TOTAL_FONT) > pilotCardInnerWidth - 130;
+                const displayedPilotTotal = shouldCompactPilotTotal
+                  ? formatIskCompactWithUnit(selectedPilotPayout)
+                  : fullPilotTotalText;
+
                 return (
                 <article
                   key={pilot.characterName}
                   className={`panel-modern flex flex-col p-5 transition-all duration-150 ${
-                    isSelected
+                    isPilotActive
                       ? 'hover:border-white/[0.12]'
                       : 'opacity-50 border-white/[0.04] hover:opacity-75'
                   }`}
@@ -587,74 +764,102 @@ export function FleetView({
                     <div className="flex flex-col items-end justify-between self-stretch gap-2">
                       <label
                         className="flex cursor-pointer items-center gap-1.5 font-mono text-[10px] tracking-[0.1em] text-[#98a2b3] uppercase select-none hover:text-[#f3f5f8]"
-                        title={isSelected ? `${pilot.characterName} vom Export ausschließen` : `${pilot.characterName} für Export auswählen`}
+                        title={isPilotActive ? `Alle Items von ${pilot.characterName} abwählen` : `Alle Items von ${pilot.characterName} auswählen`}
                       >
                         <span>Export</span>
                         <input
                           type="checkbox"
-                          checked={isSelected}
+                          checked={isAllPilotSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = isPartialPilotSelected;
+                          }}
                           onChange={() => togglePilot(pilot.characterName)}
-                          aria-label={`${pilot.characterName} für Export auswählen`}
+                          aria-label={`Alle Items von ${pilot.characterName} für Export auswählen`}
                           className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
                         />
                       </label>
                       <div className="font-mono text-[11px] tracking-[0.1em] text-[#98a2b3] uppercase tabular-nums whitespace-nowrap">
-                        {String(pilot.items.length).padStart(2, '0')} Items
+                        {isPartialPilotSelected
+                          ? `${String(pilotSelectedCount).padStart(2, '0')} / ${String(pilot.items.length).padStart(2, '0')} Items`
+                          : `${String(pilot.items.length).padStart(2, '0')} Items`}
                       </div>
                     </div>
                   </div>
 
-                  <div className="mt-5 flex-1">
+                  <div className="mt-5 flex-1 overflow-x-auto">
                     <table className="w-full border-collapse">
                       <thead>
                         <tr className="border-b border-white/[0.07] font-mono text-[10px] tracking-[0.14em] text-[#667085] uppercase">
+                          <th className="w-8 pb-2 text-center font-medium" title="Item zum Export hinzuzählen">
+                            Exp.
+                          </th>
                           <th className="pb-2 text-left font-medium">Erz / Item</th>
-                          <th className="w-12 pb-2 text-center font-medium" title="Compressed-Preis verwenden">Comp.</th>
-                          <th className="pb-2 text-right font-medium">Menge</th>
-                          <th className="pb-2 text-right font-medium">Wert</th>
+                          <th className="pb-2 pl-3 text-right font-medium">Menge</th>
+                          <th className="pb-2 pl-4 text-right font-medium">Wert</th>
                         </tr>
                       </thead>
                       <tbody>
                         {pilot.items.map((item) => {
-                          const canComp = canUseCompressedPrice(item.itemName);
-                          const compKey = getPilotItemKey(pilot.characterName, item.itemName);
+                          const itemKey = getPilotItemKey(pilot.characterName, item.itemName);
+                          const isItemSelected = !excludedPilotItems.has(itemKey);
+                          const fullValText = formatIsk(item.totalPayout);
+                          const needsCompact =
+                            item.totalPayout != null &&
+                            Math.abs(item.totalPayout) >= 1000 &&
+                            measureTextPx(fullValText, PILOT_MONO_FONT) > availableValWidth;
+                          const displayValText = needsCompact
+                            ? formatIskCompactWithUnit(item.totalPayout)
+                            : fullValText;
                           return (
-                            <tr key={item.itemName} className="border-b border-white/[0.05] text-[13px] last:border-b-0">
-                              <td className="py-2.5 pr-3 text-[#d5d9e0]">
+                            <tr
+                              key={item.itemName}
+                              className={`border-b border-white/[0.05] text-[13px] transition-opacity last:border-b-0 ${
+                                isItemSelected ? '' : 'opacity-45'
+                              }`}
+                            >
+                              <td className="py-2.5 pr-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={isItemSelected}
+                                  onChange={() => togglePilotItem(pilot.characterName, item.itemName)}
+                                  title={
+                                    isItemSelected
+                                      ? `${item.itemName} bei ${pilot.characterName} vom Export ausschließen`
+                                      : `${item.itemName} bei ${pilot.characterName} zum Export hinzuzählen`
+                                  }
+                                  aria-label={`${item.itemName} von ${pilot.characterName} für Export auswählen`}
+                                  className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
+                                />
+                              </td>
+                              <td className="w-full max-w-0 py-2.5 pr-3 text-[#d5d9e0]">
                                 <div className="flex items-center gap-2.5">
                                   <OreIcon typeId={item.typeId} name={item.priceItemName} />
-                                  <span className="truncate">{item.itemName}</span>
+                                  <span
+                                    title={item.itemName}
+                                    className={`truncate ${isItemSelected ? '' : 'line-through text-[#667085]'}`}
+                                  >
+                                    {item.itemName}
+                                  </span>
+                                  {item.isCompressed && (
+                                    <span
+                                      className="shrink-0 font-mono text-[10px] font-semibold text-[#c4b5fd]"
+                                      title={`Bewertet als ${item.priceItemName}`}
+                                    >
+                                      [C]
+                                    </span>
+                                  )}
                                 </div>
                               </td>
-                              <td className="py-2.5 text-center">
-                                {canComp ? (
-                                  <input
-                                    type="checkbox"
-                                    checked={item.isCompressed}
-                                    disabled={isFrozen}
-                                    onChange={() => {
-                                      const current = new Set(session.compressedItems ?? []);
-                                      if (current.has(compKey)) current.delete(compKey);
-                                      else current.add(compKey);
-                                      onUpdateSession(session.id, { compressedItems: Array.from(current) });
-                                    }}
-                                    title={
-                                      isFrozen
-                                        ? 'Session ist eingefroren – erst entsperren'
-                                        : `Für ${pilot.characterName} den Preis von "Compressed ${item.itemName}" nutzen (ignoriert Batch Compressed)`
-                                    }
-                                    aria-label={`${pilot.characterName} ${item.itemName} als Compressed bewerten`}
-                                    className="h-3.5 w-3.5 cursor-pointer accent-[#c4b5fd] disabled:cursor-not-allowed disabled:opacity-50"
-                                  />
-                                ) : (
-                                  <span className="font-mono text-[10px] text-[#667085]">—</span>
-                                )}
-                              </td>
-                              <td className="py-2.5 text-right font-mono text-[#d5d9e0] tabular-nums whitespace-nowrap">
+                              <td className="w-px py-2.5 pl-3 text-right font-mono text-[#d5d9e0] tabular-nums whitespace-nowrap">
                                 {formatNumber(item.quantity)}
                               </td>
-                              <td className="py-2.5 text-right font-mono text-[#f3f5f8] tabular-nums whitespace-nowrap">
-                                {formatIsk(item.totalPayout)}
+                              <td
+                                title={needsCompact ? fullValText : undefined}
+                                className={`w-px py-2.5 pl-4 text-right font-mono tabular-nums whitespace-nowrap ${
+                                  isItemSelected ? 'text-[#f3f5f8]' : 'text-[#667085] line-through'
+                                }`}
+                              >
+                                {displayValText}
                               </td>
                             </tr>
                           );
@@ -663,12 +868,17 @@ export function FleetView({
                     </table>
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between border-t border-white/[0.07] pt-3.5">
+                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-3.5">
                     <span className="font-mono text-[11px] font-semibold tracking-[0.12em] text-[#d5d9e0] uppercase">
                       Auszahlung
                     </span>
-                    <span className="font-mono text-lg font-bold tracking-tight text-[#86efac] tabular-nums">
-                      {pilot.hasMissingPrice && pilot.totalPayout === 0 ? '—' : formatIsk(pilot.totalPayout)}
+                    <span
+                      title={shouldCompactPilotTotal ? fullPilotTotalText : undefined}
+                      className={`font-mono text-lg font-bold tracking-tight tabular-nums whitespace-nowrap ${
+                        isPilotActive ? 'text-[#86efac]' : 'text-[#667085]'
+                      }`}
+                    >
+                      {displayedPilotTotal}
                     </span>
                   </div>
                 </article>
@@ -683,7 +893,7 @@ export function FleetView({
                   <h2 className="text-xl font-bold tracking-tight text-[#f3f5f8] uppercase">Summary</h2>
                   {hasPartialSelection && (
                     <span className="font-mono text-[11px] tracking-[0.08em] text-[#c4b5fd] uppercase tabular-nums">
-                      Auswahl ({selectedPilotCount}/{allPilotNames.length})
+                      Auswahl ({selectedItemCount}/{allItemKeys.length} Items)
                     </span>
                   )}
                 </div>
@@ -706,7 +916,7 @@ export function FleetView({
                     {(exportComputed ?? computed).summary.length === 0 ? (
                       <tr>
                         <td colSpan={4} className="py-6 text-center text-xs text-[#667085]">
-                          Keine Piloten für den Export ausgewählt.
+                          Keine Items für den Export ausgewählt.
                         </td>
                       </tr>
                     ) : (
@@ -753,9 +963,12 @@ export function FleetView({
                     <input
                       type="checkbox"
                       checked={allSelected}
-                      onChange={() => (allSelected ? selectNoPilots() : selectAllPilots())}
+                      ref={(el) => {
+                        if (el) el.indeterminate = hasPartialSelection;
+                      }}
+                      onChange={() => (allSelected ? selectNoItems() : selectAllItems())}
                       title={allSelected ? 'Alle abwählen' : 'Alle auswählen'}
-                      aria-label="Alle Piloten für Export auswählen"
+                      aria-label="Alle Items für Export auswählen"
                       className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
                     />
                   </th>
@@ -770,18 +983,29 @@ export function FleetView({
               </thead>
               <tbody>
                 {matrixData.rows.map((row) => {
-                  const isSelected = !excludedPilots.has(row.pilot);
+                  const pKeys = pilotItemKeysMap.get(row.pilot) ?? [];
+                  const pSelCount = pKeys.filter((k) => !excludedPilotItems.has(k)).length;
+                  const isAllSel = pKeys.length > 0 && pSelCount === pKeys.length;
+                  const isPartSel = pSelCount > 0 && pSelCount < pKeys.length;
+                  const isActive = pSelCount > 0;
+                  const selectedSum = matrixData.ores.reduce(
+                    (acc, ore) => acc + (excludedPilotItems.has(getPilotItemKey(row.pilot, ore)) ? 0 : (row.totals[ore] ?? 0)),
+                    0,
+                  );
                   return (
                     <tr
                       key={row.pilot}
                       className={`border-b border-white/[0.05] transition-colors last:border-b-0 hover:bg-white/[0.03] ${
-                        isSelected ? '' : 'opacity-45'
+                        isActive ? '' : 'opacity-45'
                       }`}
                     >
                       <td className="sticky left-0 bg-[#12151b] px-3 py-2.5 text-center">
                         <input
                           type="checkbox"
-                          checked={isSelected}
+                          checked={isAllSel}
+                          ref={(el) => {
+                            if (el) el.indeterminate = isPartSel;
+                          }}
                           onChange={() => togglePilot(row.pilot)}
                           aria-label={`${row.pilot} für Export auswählen`}
                           className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
@@ -790,13 +1014,21 @@ export function FleetView({
                       <td className="sticky left-10 bg-[#12151b] px-4 py-2.5 font-medium text-[#f3f5f8] whitespace-nowrap">
                         {row.pilot}
                       </td>
-                      {matrixData.ores.map((ore) => (
-                        <td key={ore} className="px-4 py-2.5 text-right font-mono text-[#d5d9e0] tabular-nums whitespace-nowrap">
-                          {row.totals[ore] ? formatNumber(row.totals[ore]) : '—'}
-                        </td>
-                      ))}
+                      {matrixData.ores.map((ore) => {
+                        const excluded = excludedPilotItems.has(getPilotItemKey(row.pilot, ore));
+                        return (
+                          <td
+                            key={ore}
+                            className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                              excluded ? 'text-[#667085] line-through opacity-50' : 'text-[#d5d9e0]'
+                            }`}
+                          >
+                            {row.totals[ore] ? formatNumber(row.totals[ore]) : '—'}
+                          </td>
+                        );
+                      })}
                       <td className="px-4 py-2.5 text-right font-mono font-semibold text-[#86efac] tabular-nums whitespace-nowrap">
-                        {formatNumber(row.sum)}
+                        {formatNumber(selectedSum)}
                       </td>
                     </tr>
                   );

@@ -52,6 +52,7 @@ export interface FleetSession {
   frozenAt: string | null;
   notes: string;
   compressedItems: string[];
+  autoCompress: boolean;
   entryCount: number;
   pilotCount: number;
   fileCount: number;

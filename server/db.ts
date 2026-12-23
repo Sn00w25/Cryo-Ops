@@ -144,6 +144,7 @@ export function getDb(): DatabaseSync {
       status TEXT NOT NULL DEFAULT 'active',
       notes TEXT NOT NULL DEFAULT '',
       compressed_items TEXT NOT NULL DEFAULT '[]',
+      auto_compress INTEGER NOT NULL DEFAULT 0,
       frozen_at TEXT,
       frozen_prices TEXT,
       frozen_compressed_prices TEXT
@@ -273,6 +274,7 @@ export function getDb(): DatabaseSync {
   // Safe migrations for existing DBs
   for (const sql of [
     `ALTER TABLE fleet_sessions ADD COLUMN compressed_items TEXT NOT NULL DEFAULT '[]';`,
+    `ALTER TABLE fleet_sessions ADD COLUMN auto_compress INTEGER NOT NULL DEFAULT 0;`,
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_at TEXT;`,
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_prices TEXT;`,
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_compressed_prices TEXT;`,
@@ -579,7 +581,7 @@ export function listSessions(): FleetSession[] {
   const rows = db
     .prepare(`
       SELECT
-        s.id, s.name, s.created_at, s.started_at, s.payout_rate, s.price_region_id, s.status, s.frozen_at, s.notes, s.compressed_items,
+        s.id, s.name, s.created_at, s.started_at, s.payout_rate, s.price_region_id, s.status, s.frozen_at, s.notes, s.compressed_items, s.auto_compress,
         COUNT(DISTINCT e.id) AS entry_count,
         COUNT(DISTINCT e.character_name) AS pilot_count,
         COUNT(DISTINCT f.id) AS file_count
@@ -610,6 +612,7 @@ export function listSessions(): FleetSession[] {
       frozenAt: r.frozen_at ? String(r.frozen_at) : null,
       notes: String(r.notes ?? ''),
       compressedItems,
+      autoCompress: Boolean(r.auto_compress),
       entryCount: Number(r.entry_count ?? 0),
       pilotCount: Number(r.pilot_count ?? 0),
       fileCount: Number(r.file_count ?? 0),
@@ -699,8 +702,8 @@ export function createSession(input: {
   }
 
   db.prepare(`
-    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, price_region_id, status, notes, compressed_items, frozen_at, frozen_prices, frozen_compressed_prices)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '[]', NULL, NULL, NULL)
+    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, price_region_id, status, notes, compressed_items, auto_compress, frozen_at, frozen_prices, frozen_compressed_prices)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '[]', 0, NULL, NULL, NULL)
   `).run(id, input.name.trim(), now, now, payoutRate, priceRegionId, notes);
 
   updateSettings({ activeSessionId: id });
@@ -715,6 +718,7 @@ export function createSession(input: {
     frozenAt: null,
     notes,
     compressedItems: [],
+    autoCompress: false,
     entryCount: 0,
     pilotCount: 0,
     fileCount: 0,
@@ -723,7 +727,7 @@ export function createSession(input: {
 
 export function updateSession(
   id: string,
-  patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems'>>,
+  patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
 ): FleetSession | null {
   const db = getDb();
   const existing = db
@@ -770,6 +774,10 @@ export function updateSession(
     );
     fields.push('compressed_items = ?');
     values.push(JSON.stringify(clean));
+  }
+  if (typeof patch.autoCompress === 'boolean' && nextStatus !== 'archived') {
+    fields.push('auto_compress = ?');
+    values.push(patch.autoCompress ? 1 : 0);
   }
   if (fields.length > 0) {
     values.push(id);

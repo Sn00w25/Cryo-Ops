@@ -50,6 +50,8 @@ export default function App() {
   const [deleteFilesToo, setDeleteFilesToo] = useState(true);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [shutdownConfirmOpen, setShutdownConfirmOpen] = useState(false);
+  const [appShutDown, setAppShutDown] = useState(false);
 
   const notify = useCallback((level: ToastItem['level'], message: string) => {
     const id = Date.now() + Math.random();
@@ -188,7 +190,7 @@ export default function App() {
 
   const handleUpdateSession = async (
     id: string,
-    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems'>>,
+    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
   ) => {
     const res = await fetch(`/api/sessions/${id}`, {
       method: 'PATCH',
@@ -198,6 +200,15 @@ export default function App() {
     if (res.ok) {
       await fetchSessions();
       await fetchSessionDetail(id);
+      if (patch.autoCompress === true) {
+        // Resolve real "Compressed <Item>" ESI IDs so all compressible items are detected automatically
+        void fetch(`/api/sessions/${id}/resolve-esi`, { method: 'POST' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.detail) setSessionDetail(data.detail as SessionDetail);
+          })
+          .catch(() => {});
+      }
       if (patch.status === 'active') {
         notify('info', 'Session entsperrt – es werden wieder Live-Preise verwendet.');
       } else if (patch.status === 'archived') {
@@ -287,22 +298,27 @@ export default function App() {
       const detail = data.detail as SessionDetail | undefined;
       if (detail) setSessionDetail(detail);
 
-      const compressedBaseNames = Array.from(
-        new Set(
-          (detail?.session.compressedItems ?? []).map((raw) => {
-            const idx = raw.indexOf('||');
-            return idx >= 0 ? raw.slice(idx + 2) : raw;
-          }),
-        ),
-      );
+      const compressedTypeIds = detail?.session.autoCompress
+        ? Object.values(detail.compressedPrices ?? {})
+            .map((p) => p.typeId)
+            .filter((id): id is number => id != null)
+        : Array.from(
+            new Set(
+              (detail?.session.compressedItems ?? []).map((raw) => {
+                const idx = raw.indexOf('||');
+                return idx >= 0 ? raw.slice(idx + 2) : raw;
+              }),
+            ),
+          )
+            .map((baseName) => detail?.compressedPrices?.[baseName]?.typeId ?? null)
+            .filter((id): id is number => id != null);
+
       const typeIds = Array.from(
         new Set([
           ...(detail?.entries ?? [])
             .map((e) => e.typeId)
             .filter((id): id is number => id != null),
-          ...compressedBaseNames
-            .map((baseName) => detail?.compressedPrices?.[baseName]?.typeId ?? null)
-            .filter((id): id is number => id != null),
+          ...compressedTypeIds,
         ]),
       );
       if (typeIds.length > 0) {
@@ -334,6 +350,39 @@ export default function App() {
     if (activeSessionId) void fetchSessionDetail(activeSessionId);
   };
 
+  const handleConfirmShutdown = async () => {
+    setShutdownConfirmOpen(false);
+    try {
+      const res = await fetch('/api/app/shutdown', { method: 'POST' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        notify('error', data.error ?? 'Cryo Ops konnte nicht beendet werden.');
+        return;
+      }
+      setAppShutDown(true);
+    } catch {
+      setAppShutDown(true);
+    }
+  };
+
+  if (appShutDown) {
+    return (
+      <div className="flex h-screen flex-col items-center justify-center bg-[#0a0c10] px-6 text-center text-[#f3f5f8]">
+        <div className="panel-modern max-w-md p-8">
+          <div className="font-mono text-[11px] tracking-[0.16em] text-[#98a2b3] uppercase">
+            Cryo Ops
+          </div>
+          <h1 className="mt-2 text-xl font-bold tracking-tight text-[#f3f5f8]">
+            Cryo Ops wurde beendet
+          </h1>
+          <p className="mt-2.5 text-xs leading-relaxed text-[#98a2b3]">
+            Die lokale Datenbank wurde sicher gespeichert und der Hintergrunddienst gestoppt. Du kannst dieses Browser-Tab jetzt schließen.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen flex-col overflow-hidden text-[#f3f5f8]">
       <TopNav
@@ -342,6 +391,7 @@ export default function App() {
         watcher={watcher}
         updateStatus={updateStatus}
         onOpenUpdate={() => setUpdateModalOpen(true)}
+        onRequestShutdown={() => setShutdownConfirmOpen(true)}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -425,6 +475,16 @@ export default function App() {
         onClose={() => setUpdateModalOpen(false)}
         onStatusUpdated={setUpdateStatus}
         onNotify={notify}
+      />
+
+      <ConfirmModal
+        open={shutdownConfirmOpen}
+        title="Cryo Ops beenden"
+        description="Der lokale Cryo-Ops-Dienst wird sicher gestoppt und alle offenen Datenbank-Änderungen werden gespeichert."
+        confirmLabel="Beenden"
+        tone="danger"
+        onCancel={() => setShutdownConfirmOpen(false)}
+        onConfirm={() => void handleConfirmShutdown()}
       />
 
       {/* Toasts */}

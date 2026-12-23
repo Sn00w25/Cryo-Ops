@@ -22,6 +22,15 @@ export function formatIskCompact(value: number | null | undefined): string {
   return nfDec2.format(value);
 }
 
+export function formatIskCompactWithUnit(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return '—';
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) return `${nfDec2.format(value / 1_000_000_000)} B ISK`;
+  if (abs >= 1_000_000) return `${nfDec2.format(value / 1_000_000)} M ISK`;
+  if (abs >= 1_000) return `${nfDec2.format(value / 1_000)} K ISK`;
+  return `${nfInt.format(Math.round(value))} ISK`;
+}
+
 export function formatIskShort(value: number | null | undefined): string {
   if (value == null || Number.isNaN(value)) return '—';
   const abs = Math.abs(value);
@@ -231,7 +240,8 @@ export function computeFleetPayouts(
   prices: Record<string, SessionItemPrice>,
   payoutRate: number,
   compressedPrices: Record<string, SessionItemPrice> = {},
-  compressedItems: string[] = [],
+  _compressedItems: string[] = [],
+  autoCompress = false,
 ): {
   pilots: PilotPayoutCard[];
   summary: SummaryOreRow[];
@@ -239,22 +249,23 @@ export function computeFleetPayouts(
   missingPriceItems: string[];
 } {
   const factor = payoutRate / 100;
-  const compressedSet = new Set(compressedItems);
 
-  const pickPrice = (characterName: string, itemName: string) => {
+  const pickPrice = (_characterName: string, itemName: string) => {
     const canComp = canUseCompressedPrice(itemName);
-    const useComp = canComp && compressedSet.has(getPilotItemKey(characterName, itemName));
+    const compInfo = compressedPrices[itemName];
+    const hasCompressedVariant = Boolean(compInfo && (compInfo.typeId != null || compInfo.unitPrice != null));
+    const useComp = autoCompress && canComp && hasCompressedVariant;
     if (useComp) {
       return {
         isCompressed: true,
         canCompress: true,
         priceItemName: `Compressed ${itemName}`,
-        info: compressedPrices[itemName],
+        info: compInfo,
       };
     }
     return {
       isCompressed: false,
-      canCompress: canComp,
+      canCompress: canComp && hasCompressedVariant,
       priceItemName: itemName,
       info: prices[itemName],
     };

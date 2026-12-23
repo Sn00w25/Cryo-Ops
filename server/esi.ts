@@ -201,23 +201,35 @@ export async function resolveSessionEntities(sessionId: string): Promise<{
     .prepare(`SELECT DISTINCT item_name FROM loot_entries WHERE session_id = ? AND type_id IS NULL`)
     .all(sessionId) as Array<{ item_name: string }>;
 
-  // Also resolve non-batch "Compressed <ItemName>" type IDs for items marked as compressed
+  // Resolve non-batch "Compressed <ItemName>" type IDs when auto_compress is enabled
   const sessionRow = db
-    .prepare(`SELECT compressed_items FROM fleet_sessions WHERE id = ?`)
-    .get(sessionId) as { compressed_items: string } | undefined;
-  let compressedList: string[] = [];
-  if (sessionRow?.compressed_items) {
+    .prepare(`SELECT compressed_items, auto_compress FROM fleet_sessions WHERE id = ?`)
+    .get(sessionId) as { compressed_items: string; auto_compress?: number } | undefined;
+
+  const baseNamesToCheck = new Set<string>();
+  if (sessionRow?.auto_compress) {
+    const allSessionItems = db
+      .prepare(`SELECT DISTINCT item_name FROM loot_entries WHERE session_id = ?`)
+      .all(sessionId) as Array<{ item_name: string }>;
+    for (const row of allSessionItems) {
+      baseNamesToCheck.add(row.item_name);
+    }
+  } else if (sessionRow?.compressed_items) {
     try {
       const parsed = JSON.parse(sessionRow.compressed_items);
-      if (Array.isArray(parsed)) compressedList = parsed.map(String);
+      if (Array.isArray(parsed)) {
+        for (const rawKey of parsed.map(String)) {
+          const sepIdx = rawKey.indexOf('||');
+          baseNamesToCheck.add(sepIdx >= 0 ? rawKey.slice(sepIdx + 2) : rawKey);
+        }
+      }
     } catch {
-      compressedList = [];
+      // ignore malformed json
     }
   }
+
   const missingCompressed: string[] = [];
-  for (const rawKey of compressedList) {
-    const sepIdx = rawKey.indexOf('||');
-    const baseName = sepIdx >= 0 ? rawKey.slice(sepIdx + 2) : rawKey;
+  for (const baseName of baseNamesToCheck) {
     const compName = getCompressedItemName(baseName);
     if (!compName) continue;
     const exists = db

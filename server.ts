@@ -6,6 +6,7 @@ import {
   DEFAULT_EXCLUDE_FLAGS,
   IMPORTED_LOGS_DIR,
   SAMPLE_LOGS_DIR,
+  closeDb,
   createSession,
   deleteSession,
   ensureDirectories,
@@ -177,6 +178,35 @@ async function startServer(): Promise<void> {
     } catch (err: unknown) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // Clean shutdown for portable Windows tray launcher & in-app Beenden button
+  app.post('/api/app/shutdown', (req, res) => {
+    if (!isPortableMode()) {
+      res.status(403).json({ error: 'Beenden über die App ist nur im Portable-Modus verfügbar.' });
+      return;
+    }
+    const remote = req.socket.remoteAddress ?? '';
+    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!isLoopback) {
+      res.status(403).json({ error: 'Zugriff nur lokal erlaubt.' });
+      return;
+    }
+
+    res.json({ ok: true });
+    setTimeout(() => {
+      abortActiveSync();
+      for (const client of sseClients) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+      sseClients.clear();
+      closeDb();
+      process.exit(0);
+    }, 200);
   });
 
   app.post('/api/watcher/scan', async (req, res) => {

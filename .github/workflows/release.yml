@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     env:
       NODE_PORTABLE_VERSION: '22.14.0'
 
@@ -31,22 +31,21 @@ jobs:
 
       - name: Release-Tag bestimmen und prüfen
         id: meta
+        shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            RAW="$INPUT_VERSION"
-          else
-            RAW="${GITHUB_REF_NAME}"
-          fi
-          RAW="${RAW#v}"
-          if ! printf '%s' "$RAW" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "Ungültige Version: $RAW (erwartet z. B. v1.0.0)"
+          $raw = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
+          $raw = ($raw ?? '').Trim() -replace '^[vV]', ''
+          if ($raw -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            Write-Error "Ungültige Version: $raw (erwartet z. B. v1.0.0)"
             exit 1
-          fi
-          echo "version=$RAW" >> "$GITHUB_OUTPUT"
-          echo "tag=v$RAW" >> "$GITHUB_OUTPUT"
+          }
+          $asmBase = ($raw -split '-')[0]
+          "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asm_version=$asmBase.0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Node.js 22 einrichten
         uses: actions/setup-node@v5
@@ -54,77 +53,150 @@ jobs:
           node-version: '22'
 
       - name: Abhängigkeiten installieren
+        shell: pwsh
         run: |
-          if [ -f package-lock.json ]; then
+          if (Test-Path package-lock.json) {
             npm ci --legacy-peer-deps --no-audit --no-fund
-          else
+          } else {
             npm install --legacy-peer-deps --no-audit --no-fund
-          fi
+          }
 
       - name: Cryo Ops Portable-App bauen
+        shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: npm run build:portable
 
-      - name: Update-Archiv erstellen (Cryo-Ops-Update.zip)
+      - name: Cryo Ops.exe Windows-Tray-Launcher kompilieren
+        shell: pwsh
+        env:
+          ASM_VERSION: ${{ steps.meta.outputs.asm_version }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          mkdir -p release-assets
-          (cd portable-build/app && zip -9 -r ../../release-assets/Cryo-Ops-Update.zip server.cjs version.json dist)
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          if (-not (Test-Path $csc)) {
+            Write-Error "C# Compiler nicht gefunden: $csc"
+            exit 1
+          }
+          $asmLines = @(
+            'using System.Reflection;',
+            '[assembly: AssemblyTitle("Cryo Ops")]',
+            '[assembly: AssemblyDescription("Cryo Ops - EVE Online Fleet & Market Dashboard")]',
+            '[assembly: AssemblyCompany("Sn00w")]',
+            '[assembly: AssemblyProduct("Cryo Ops")]',
+            "[assembly: AssemblyVersion(`"$env:ASM_VERSION`")]",
+            "[assembly: AssemblyFileVersion(`"$env:ASM_VERSION`")]",
+            "[assembly: AssemblyInformationalVersion(`"$env:RELEASE_VERSION`")]"
+          )
+          $asmInfoPath = Join-Path $PWD 'portable-build\AssemblyInfo.cs'
+          [System.IO.File]::WriteAllText($asmInfoPath, ($asmLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($false))
+
+          & $csc /nologo /target:winexe /optimize+ /utf8output `
+            /win32icon:portable-build\cryo-ops.ico `
+            /r:System.Windows.Forms.dll `
+            /r:System.Drawing.dll `
+            "/out:portable-build\Cryo Ops.exe" `
+            launcher\CryoOpsLauncher.cs `
+            $asmInfoPath
+
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Kompilierung von Cryo Ops.exe fehlgeschlagen (Exit $LASTEXITCODE)."
+            exit 1
+          }
+
+          Remove-Item $asmInfoPath -Force
+          Remove-Item 'portable-build\cryo-ops.ico' -Force
+          Remove-Item 'portable-build\Cryo-Ops-Start.bat' -Force
+          Get-Item 'portable-build\Cryo Ops.exe' | Select-Object Name, Length
+
+      - name: Update-Archiv erstellen (Cryo-Ops-Update.zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          node scripts/create-zip.mjs portable-build/app release-assets/Cryo-Ops-Update.zip
 
       - name: Portable Node.js Windows x64 herunterladen & SHA-256 prüfen
+        shell: pwsh
         run: |
-          NODE_ZIP="node-v${NODE_PORTABLE_VERSION}-win-x64.zip"
-          curl -fsSL "https://nodejs.org/dist/v${NODE_PORTABLE_VERSION}/${NODE_ZIP}" -o "/tmp/${NODE_ZIP}"
-          curl -fsSL "https://nodejs.org/dist/v${NODE_PORTABLE_VERSION}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt
-          EXPECTED="$(grep "  ${NODE_ZIP}$" /tmp/SHASUMS256.txt | awk '{print $1}')"
-          ACTUAL="$(sha256sum "/tmp/${NODE_ZIP}" | awk '{print $1}')"
-          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
-            echo "SHA-256 Prüfsumme für ${NODE_ZIP} stimmt nicht überein!"
+          $nodeVer = $env:NODE_PORTABLE_VERSION
+          $nodeZip = "node-v$nodeVer-win-x64.zip"
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'cryo-node'
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+
+          $zipPath = Join-Path $tmpDir $nodeZip
+          $shaPath = Join-Path $tmpDir 'SHASUMS256.txt'
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/v$nodeVer/$nodeZip" -OutFile $zipPath
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/v$nodeVer/SHASUMS256.txt" -OutFile $shaPath
+
+          $expectedLine = Select-String -Path $shaPath -Pattern "  $([regex]::Escape($nodeZip))$" | Select-Object -First 1
+          $expected = if ($expectedLine) { ($expectedLine.Line -split '\s+')[0].ToLowerInvariant() } else { '' }
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not $expected -or $expected -ne $actual) {
+            Write-Error "SHA-256 Prüfsumme für $nodeZip stimmt nicht überein! Erwartet: $expected, Gefunden: $actual"
             exit 1
-          fi
-          mkdir -p portable-build/runtime
-          unzip -j "/tmp/${NODE_ZIP}" "node-v${NODE_PORTABLE_VERSION}-win-x64/node.exe" -d portable-build/runtime
+          }
+
+          $extractDir = Join-Path $tmpDir 'extracted'
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          New-Item -ItemType Directory -Force -Path portable-build\runtime | Out-Null
+          Copy-Item (Join-Path $extractDir "node-v$nodeVer-win-x64\node.exe") 'portable-build\runtime\node.exe' -Force
 
       - name: Windows-Portable-Paket erstellen (Cryo-Ops-Windows-Portable.zip)
+        shell: pwsh
         run: |
-          rm -rf /tmp/cryo-stage
-          mkdir -p "/tmp/cryo-stage/Cryo Ops"
-          cp -r portable-build/* "/tmp/cryo-stage/Cryo Ops/"
-          (cd /tmp/cryo-stage && zip -9 -r "${GITHUB_WORKSPACE}/release-assets/Cryo-Ops-Windows-Portable.zip" "Cryo Ops")
-          ls -lh release-assets/
+          node scripts/create-zip.mjs portable-build release-assets/Cryo-Ops-Windows-Portable.zip "Cryo Ops"
+          Get-ChildItem release-assets | Select-Object Name, Length
 
       - name: GitHub Release veröffentlichen
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           CUSTOM_NOTES: ${{ github.event.inputs.notes }}
         run: |
-          NOTES_FILE=/tmp/release-notes.md
-          {
-            echo "## Cryo Ops ${TAG}"
-            echo ""
-            if [ -n "$CUSTOM_NOTES" ]; then
-              echo "$CUSTOM_NOTES"
-              echo ""
-            fi
-            echo "### Erstinstallation (Windows 11/10 64-Bit – keine Zusatzsoftware nötig)"
-            echo "1. **\`Cryo-Ops-Windows-Portable.zip\`** herunterladen und an einem beliebigen Ort entpacken."
-            echo "2. **\`Cryo-Ops-Start.bat\`** per Doppelklick starten."
-            echo ""
-            echo "### Bereits installiert?"
-            echo "Einfach in Cryo Ops oben rechts auf **Update ${TAG}** klicken – lokale Preisdatenbank (\`data/\`) und Logs bleiben erhalten."
-          } > "$NOTES_FILE"
+          $notesLines = @(
+            "## Cryo Ops $env:TAG",
+            ""
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:CUSTOM_NOTES)) {
+            $notesLines += $env:CUSTOM_NOTES
+            $notesLines += ""
+          }
+          $notesLines += @(
+            "### Erstinstallation (Windows 11/10 64-Bit – keine Zusatzsoftware nötig)",
+            '1. **`Cryo-Ops-Windows-Portable.zip`** herunterladen und an einem beliebigen Ort entpacken.',
+            '2. **`Cryo Ops.exe`** per Doppelklick starten (läuft ohne Konsolenfenster im System-Tray neben der Uhr).',
+            '   *(Hinweis bei Windows SmartScreen beim allerersten Start: **Weitere Informationen** → **Trotzdem ausführen**.)*',
+            "",
+            "### Beenden",
+            "Direkt im Browser oben rechts auf **Beenden** klicken – oder per Rechtsklick auf das **Cryo-Ops-Symbol** in der Taskleiste (neben der Uhr) → **Cryo Ops beenden**.",
+            "",
+            "### Bereits installiert?",
+            "Einfach in Cryo Ops oben rechts auf **Update $env:TAG** klicken – lokale Preisdatenbank (``data/``) und Logs bleiben erhalten."
+          )
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/Cryo-Ops-Windows-Portable.zip release-assets/Cryo-Ops-Update.zip --clobber
-            gh release edit "$TAG" --title "Cryo Ops ${TAG}" --notes-file "$NOTES_FILE"
-          else
-            gh release create "$TAG" \
-              release-assets/Cryo-Ops-Windows-Portable.zip \
-              release-assets/Cryo-Ops-Update.zip \
-              --target "${GITHUB_SHA}" \
-              --title "Cryo Ops ${TAG}" \
-              --notes-file "$NOTES_FILE"
-          fi
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            gh release upload $env:TAG release-assets/Cryo-Ops-Windows-Portable.zip release-assets/Cryo-Ops-Update.zip --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:TAG --title "Cryo Ops $env:TAG" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $env:TAG `
+              release-assets/Cryo-Ops-Windows-Portable.zip `
+              release-assets/Cryo-Ops-Update.zip `
+              --target $env:GITHUB_SHA `
+              --title "Cryo Ops $env:TAG" `
+              --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -1,4 +1,4 @@
-import { ArrowDownToLine, BarChart3, Layers } from 'lucide-react';
+import { ArrowDownToLine, BarChart3, Layers, Power } from 'lucide-react';
 import type { UpdateStatus, WatcherStatus } from '../../shared/types.ts';
 
 export type ActiveTab = 'fleet' | 'market';
@@ -9,6 +9,7 @@ interface TopNavProps {
   watcher: WatcherStatus | null;
   updateStatus: UpdateStatus | null;
   onOpenUpdate: () => void;
+  onRequestShutdown?: () => void;
 }
 
 export function TopNav({
@@ -17,6 +18,7 @@ export function TopNav({
   watcher,
   updateStatus,
   onOpenUpdate,
+  onRequestShutdown,
 }: TopNavProps) {
   const watcherActive = Boolean(watcher?.enabled && watcher?.exists);
   const watcherLabel = watcher?.enabled
@@ -121,6 +123,19 @@ export function TopNav({
           />
           <span>{watcherLabel}</span>
         </button>
+
+        {updateStatus?.portable && onRequestShutdown && (
+          <button
+            type="button"
+            onClick={onRequestShutdown}
+            title="Cryo Ops beenden"
+            aria-label="Cryo Ops beenden"
+            className="flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs font-medium text-[#98a2b3] transition-colors hover:border-[#fda4af]/40 hover:bg-[#fda4af]/10 hover:text-[#fecdd3] whitespace-nowrap"
+          >
+            <Power className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Beenden</span>
+          </button>
+        )}
       </div>
     </header>
   );
