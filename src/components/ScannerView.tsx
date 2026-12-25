@@ -33,6 +33,8 @@ import {
   formatIsk,
   formatIskCompact,
   formatNumber,
+  formatPct,
+  formatRatio,
   getEveSecColorClass,
   shortenStationName,
 } from '../lib/format.ts';
@@ -89,15 +91,6 @@ function readStoredFees(): { salesTaxPct: number; brokerFeePct: number } {
   }
 }
 
-function formatPct(val: number | null | undefined, signed = false): string {
-  if (val == null || !Number.isFinite(val)) return '—';
-  const sign = signed && val > 0.05 ? '+' : '';
-  return `${sign}${val.toLocaleString('de-DE', {
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1,
-  })} %`;
-}
-
 function formatDays(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val)) return '—';
   if (val >= 100) return '>99 T';
@@ -105,14 +98,6 @@ function formatDays(val: number | null | undefined): string {
     minimumFractionDigits: 1,
     maximumFractionDigits: 1,
   })} T`;
-}
-
-function formatRatio(val: number | null | undefined): string {
-  if (val == null || !Number.isFinite(val)) return '—';
-  return `${val.toLocaleString('de-DE', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}×`;
 }
 
 function formatSec(sec: number | null): string {
@@ -277,15 +262,31 @@ export function ScannerView({
       .catch(() => {});
   }, [loadScannerStatus]);
 
-  // Refresh ticket budget cleanly every 10s while tab is open
+  // Refresh ticket budget cleanly every 10s while browser tab is visible
   useEffect(() => {
     const iv = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void loadScannerStatus();
     }, 10_000);
     return () => clearInterval(iv);
   }, [loadScannerStatus]);
 
+  const liqAbortRef = useRef<AbortController | null>(null);
+  const shortAbortRef = useRef<AbortController | null>(null);
+  const arbAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      liqAbortRef.current?.abort();
+      shortAbortRef.current?.abort();
+      arbAbortRef.current?.abort();
+    };
+  }, []);
+
   const runLiquidityScan = useCallback(async () => {
+    liqAbortRef.current?.abort();
+    const controller = new AbortController();
+    liqAbortRef.current = controller;
     setLiqLoading(true);
     try {
       const minIsk = Number(liqMinIskM.replace(',', '.'));
@@ -294,6 +295,7 @@ export function ScannerView({
       const res = await fetch('/api/scanner/liquidity', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           regionId: liqRegionId,
           groupId: liqGroupId,
@@ -308,14 +310,16 @@ export function ScannerView({
         }),
       });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error ?? 'Liquidity-Scan fehlgeschlagen');
       setLiqResults(data.results ?? []);
       setLiqMeta(data.meta ?? null);
       if (data.budget) setBudget(data.budget);
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       onNotify('error', err instanceof Error ? err.message : 'Liquidity-Scan fehlgeschlagen');
     } finally {
-      setLiqLoading(false);
+      if (!controller.signal.aborted) setLiqLoading(false);
     }
   }, [
     excludeFlags,
@@ -331,6 +335,9 @@ export function ScannerView({
   ]);
 
   const runShortageScan = useCallback(async () => {
+    shortAbortRef.current?.abort();
+    const controller = new AbortController();
+    shortAbortRef.current = controller;
     setShortLoading(true);
     try {
       const maxTurn = Number(shortMaxTurnover.replace(',', '.'));
@@ -338,6 +345,7 @@ export function ScannerView({
       const res = await fetch('/api/scanner/shortage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           regionId: shortRegionId,
           refRegionId: shortRefRegionId,
@@ -353,14 +361,16 @@ export function ScannerView({
         }),
       });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) throw new Error(data.error ?? 'Shortage-Scan fehlgeschlagen');
       setShortResults(data.results ?? []);
       setShortMeta(data.meta ?? null);
       if (data.budget) setBudget(data.budget);
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
       onNotify('error', err instanceof Error ? err.message : 'Shortage-Scan fehlgeschlagen');
     } finally {
-      setShortLoading(false);
+      if (!controller.signal.aborted) setShortLoading(false);
     }
   }, [
     excludeFlags,
@@ -378,6 +388,9 @@ export function ScannerView({
 
   const runArbitrageScan = useCallback(
     async (resolveRoutes = true) => {
+      arbAbortRef.current?.abort();
+      const controller = new AbortController();
+      arbAbortRef.current = controller;
       setArbLoading(true);
       try {
         const maxJ = arbMaxJumps.trim() !== '' ? Number(arbMaxJumps) : null;
@@ -386,6 +399,7 @@ export function ScannerView({
         const res = await fetch('/api/scanner/arbitrage', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             mode: arbMode,
             scope: arbScope,
@@ -403,6 +417,7 @@ export function ScannerView({
           }),
         });
         const data = await res.json();
+        if (controller.signal.aborted) return;
         if (!res.ok) throw new Error(data.error ?? 'Arbitrage-Scan fehlgeschlagen');
         setArbResults(data.results ?? []);
         setArbMeta({
@@ -412,9 +427,10 @@ export function ScannerView({
         });
         if (data.budget) setBudget(data.budget);
       } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
         onNotify('error', err instanceof Error ? err.message : 'Arbitrage-Scan fehlgeschlagen');
       } finally {
-        setArbLoading(false);
+        if (!controller.signal.aborted) setArbLoading(false);
       }
     },
     [

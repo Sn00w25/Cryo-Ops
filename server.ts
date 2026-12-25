@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import type {
   ExcludeFlags,
   RouteFlag,
@@ -72,13 +72,32 @@ import {
   restartWatcher,
   scanWatchFolder,
   setWatcherEmitter,
+  stopWatcher,
 } from './server/watcher.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProd = process.env.NODE_ENV === 'production';
+const MAX_SSE_CLIENTS = 50;
+const SSE_KEEPALIVE_MS = 25_000;
+const MAX_IMPORT_TEXT_BYTES = 4 * 1024 * 1024;
+
+// Strict input parsing helpers
+function parsePositiveInt(val: unknown): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function parseOptionalPositiveInt(val: unknown): number | null | undefined {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 
 // SSE clients registry
 const sseClients = new Set<Response>();
+let sseKeepaliveTimer: NodeJS.Timeout | null = null;
+
 function broadcast(event: ServerEvent): void {
   const payload = `data: ${JSON.stringify(event)}\n\n`;
   for (const res of sseClients) {
@@ -88,6 +107,30 @@ function broadcast(event: ServerEvent): void {
       sseClients.delete(res);
     }
   }
+}
+
+function cleanupAndExit(exitCode: number): void {
+  if (sseKeepaliveTimer) {
+    clearInterval(sseKeepaliveTimer);
+    sseKeepaliveTimer = null;
+  }
+  stopWatcher();
+  abortActiveSync();
+  abortActiveScanner();
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch {
+      // ignore
+    }
+  }
+  sseClients.clear();
+  try {
+    closeDb();
+  } catch {
+    // ignore
+  }
+  process.exit(exitCode);
 }
 
 function parseExcludeFromQuery(query: Request['query']): ExcludeFlags {
@@ -118,10 +161,32 @@ async function startServer(): Promise<void> {
   setEsiEmitter(broadcast);
 
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    next();
+  });
   app.use(express.json({ limit: '5mb' }));
+
+  // SSE keepalive prevents idle proxies from dropping long-lived event streams
+  sseKeepaliveTimer = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, SSE_KEEPALIVE_MS);
 
   // SSE endpoint for live watcher & ESI progress updates
   app.get('/api/events', (req: Request, res: Response) => {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      res.status(503).json({ error: 'Zu viele gleichzeitige Live-Verbindungen.' });
+      return;
+    }
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -143,12 +208,28 @@ async function startServer(): Promise<void> {
   app.put('/api/settings', (req, res) => {
     const body = req.body ?? {};
     const patch: Record<string, unknown> = {};
-    if (typeof body.watchPath === 'string') patch.watchPath = body.watchPath.trim();
+    if (typeof body.watchPath === 'string') {
+      const cleaned = body.watchPath.trim();
+      if (cleaned.includes('\0') || cleaned.length > 500) {
+        res.status(400).json({ error: 'Ungültiger Ordnerpfad.' });
+        return;
+      }
+      patch.watchPath = cleaned;
+    }
     if (body.activeSessionId === null || typeof body.activeSessionId === 'string') {
       patch.activeSessionId = body.activeSessionId;
     }
-    if (typeof body.defaultRegionId === 'number') patch.defaultRegionId = body.defaultRegionId;
-    if (typeof body.defaultPayoutRate === 'number') patch.defaultPayoutRate = body.defaultPayoutRate;
+    if (body.defaultRegionId !== undefined) {
+      const rid = parsePositiveInt(body.defaultRegionId);
+      if (rid === null) {
+        res.status(400).json({ error: 'Ungültige Standard-Region-ID.' });
+        return;
+      }
+      patch.defaultRegionId = rid;
+    }
+    if (typeof body.defaultPayoutRate === 'number' && Number.isFinite(body.defaultPayoutRate)) {
+      patch.defaultPayoutRate = Math.max(0, Math.min(200, body.defaultPayoutRate));
+    }
     if (typeof body.watcherEnabled === 'boolean') patch.watcherEnabled = body.watcherEnabled;
     if (body.excludeFlags && typeof body.excludeFlags === 'object') {
       patch.excludeFlags = { ...DEFAULT_EXCLUDE_FLAGS, ...body.excludeFlags };
@@ -213,20 +294,7 @@ async function startServer(): Promise<void> {
     }
 
     res.json({ ok: true });
-    setTimeout(() => {
-      abortActiveSync();
-      abortActiveScanner();
-      for (const client of sseClients) {
-        try {
-          client.end();
-        } catch {
-          // ignore
-        }
-      }
-      sseClients.clear();
-      closeDb();
-      process.exit(0);
-    }, 200);
+    setTimeout(() => cleanupAndExit(0), 200);
   });
 
   app.post('/api/watcher/scan', async (req, res) => {
@@ -259,16 +327,27 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/sessions', (req, res) => {
-    const name = String(req.body?.name ?? '').trim();
+    const name = String(req.body?.name ?? '').trim().slice(0, 160);
     if (!name) {
       res.status(400).json({ error: 'Session-Name ist erforderlich.' });
       return;
     }
+    const priceRegionId =
+      req.body?.priceRegionId !== undefined ? parsePositiveInt(req.body.priceRegionId) : null;
+    if (req.body?.priceRegionId !== undefined && priceRegionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const payoutRate =
+      typeof req.body?.payoutRate === 'number' && Number.isFinite(req.body.payoutRate)
+        ? Math.max(0, Math.min(200, req.body.payoutRate))
+        : undefined;
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 5000) : '';
     const session = createSession({
       name,
-      payoutRate: typeof req.body?.payoutRate === 'number' ? req.body.payoutRate : undefined,
-      priceRegionId: typeof req.body?.priceRegionId === 'number' ? req.body.priceRegionId : undefined,
-      notes: typeof req.body?.notes === 'string' ? req.body.notes : '',
+      payoutRate,
+      priceRegionId: priceRegionId ?? undefined,
+      notes,
     });
     broadcast({ type: 'sessions_changed' });
     res.status(201).json({ session });
@@ -285,7 +364,27 @@ async function startServer(): Promise<void> {
   });
 
   app.patch('/api/sessions/:id', (req, res) => {
-    const updated = updateSession(req.params.id, req.body ?? {});
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const sanitized: Record<string, unknown> = { ...body };
+    if (typeof body.name === 'string') sanitized.name = body.name.trim().slice(0, 160);
+    if (typeof body.notes === 'string') sanitized.notes = body.notes.slice(0, 5000);
+    if (body.payoutRate !== undefined) {
+      const rate = Number(body.payoutRate);
+      if (!Number.isFinite(rate)) {
+        res.status(400).json({ error: 'Ungültige Auszahlungsrate.' });
+        return;
+      }
+      sanitized.payoutRate = Math.max(0, Math.min(200, rate));
+    }
+    if (body.priceRegionId !== undefined) {
+      const rid = parsePositiveInt(body.priceRegionId);
+      if (rid === null) {
+        res.status(400).json({ error: 'Ungültige Region-ID.' });
+        return;
+      }
+      sanitized.priceRegionId = rid;
+    }
+    const updated = updateSession(req.params.id, sanitized);
     if (!updated) {
       res.status(404).json({ error: 'Session nicht gefunden.' });
       return;
@@ -338,16 +437,32 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Session nicht gefunden.' });
       return;
     }
-    const content = String(req.body?.content ?? '');
-    const fileName = path.basename(String(req.body?.fileName ?? `upload_${Date.now()}.txt`)).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
     if (!content.trim()) {
       res.status(400).json({ error: 'Dateiinhalt ist leer.' });
       return;
     }
+    if (Buffer.byteLength(content, 'utf8') > MAX_IMPORT_TEXT_BYTES) {
+      res.status(413).json({ error: 'Dateiinhalt überschreitet das Limit von 4 MB.' });
+      return;
+    }
+    const rawFileName = path
+      .basename(String(req.body?.fileName ?? `upload_${Date.now()}.txt`))
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/^\.+/, '');
+    const baseName = rawFileName || `upload_${Date.now()}.txt`;
+    const safeName = /\.(txt|tsv)$/i.test(baseName) ? baseName : `${baseName}.txt`;
+
     const settings = getSettings();
-    if (!fs.existsSync(settings.watchPath)) fs.mkdirSync(settings.watchPath, { recursive: true });
-    const safeName = /\.(txt|tsv)$/i.test(fileName) ? fileName : `${fileName}.txt`;
-    fs.writeFileSync(path.join(settings.watchPath, safeName), content, 'utf8');
+    const watchRoot = path.resolve(settings.watchPath);
+    if (!fs.existsSync(watchRoot)) fs.mkdirSync(watchRoot, { recursive: true });
+    const targetPath = path.resolve(watchRoot, safeName);
+    if (!targetPath.startsWith(watchRoot + path.sep)) {
+      res.status(400).json({ error: 'Ungültiger Dateiname.' });
+      return;
+    }
+
+    fs.writeFileSync(targetPath, content, 'utf8');
     const result = await scanWatchFolder(sessionId);
     res.json({ result, detail: getSessionDetail(sessionId) });
   });
@@ -382,8 +497,8 @@ async function startServer(): Promise<void> {
 
   app.post('/api/market/groups/:id/load', async (req, res) => {
     try {
-      const gid = Number(req.params.id);
-      if (!Number.isFinite(gid)) {
+      const gid = parsePositiveInt(req.params.id);
+      if (gid === null) {
         res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
         return;
       }
@@ -395,14 +510,26 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/market/items', (req, res) => {
-    const regionId = Number(req.query.regionId ?? getSettings().defaultRegionId);
-    const query = typeof req.query.q === 'string' ? req.query.q : '';
-    const groupId = req.query.groupId !== undefined && req.query.groupId !== '' ? Number(req.query.groupId) : null;
+    const regionId =
+      req.query.regionId !== undefined && req.query.regionId !== ''
+        ? parsePositiveInt(req.query.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+    const groupId = parseOptionalPositiveInt(req.query.groupId);
+    if (groupId === undefined) {
+      res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+      return;
+    }
     const rawTypeIds = typeof req.query.typeIds === 'string' ? req.query.typeIds : undefined;
     const typeIds = rawTypeIds !== undefined
       ? rawTypeIds.split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0)
       : undefined;
-    const limit = Number(req.query.limit ?? 200);
+    const rawLimit = Number(req.query.limit ?? 200);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 200;
     const excludeFlags = parseExcludeFromQuery(req.query);
     const items = searchMarketItems({ query, groupId, typeIds, regionId, excludeFlags, limit });
     res.json({ items });
@@ -523,8 +650,19 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/market/items/:typeId', (req, res) => {
-    const typeId = Number(req.params.typeId);
-    const regionId = Number(req.query.regionId ?? getSettings().defaultRegionId);
+    const typeId = parsePositiveInt(req.params.typeId);
+    if (typeId === null) {
+      res.status(400).json({ error: 'Ungültige Item-ID.' });
+      return;
+    }
+    const regionId =
+      req.query.regionId !== undefined && req.query.regionId !== ''
+        ? parsePositiveInt(req.query.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
     const excludeFlags = parseExcludeFromQuery(req.query);
 
     const dbMatch = getMarketItemById(typeId, regionId, excludeFlags);
@@ -548,8 +686,17 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/market/sync/estimate', (req, res) => {
-    const regionId = Number(req.body?.regionId ?? getSettings().defaultRegionId);
-    const typeIds = Array.isArray(req.body?.typeIds) ? req.body.typeIds.map(Number).filter(Number.isFinite) : [];
+    const regionId =
+      req.body?.regionId !== undefined && req.body?.regionId !== ''
+        ? parsePositiveInt(req.body.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const typeIds = Array.isArray(req.body?.typeIds)
+      ? req.body.typeIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : [];
     const includeHistory = req.body?.includeHistory !== false;
     const includeOrders = req.body?.includeOrders !== false;
     const forceHistory = req.body?.forceHistory === true;
@@ -558,8 +705,17 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/market/sync/start', (req, res) => {
-    const regionId = Number(req.body?.regionId ?? getSettings().defaultRegionId);
-    const typeIds = Array.isArray(req.body?.typeIds) ? req.body.typeIds.map(Number).filter(Number.isFinite) : [];
+    const regionId =
+      req.body?.regionId !== undefined && req.body?.regionId !== ''
+        ? parsePositiveInt(req.body.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const typeIds = Array.isArray(req.body?.typeIds)
+      ? req.body.typeIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : [];
     const includeHistory = req.body?.includeHistory !== false;
     const includeOrders = req.body?.includeOrders !== false;
     const forceHistory = req.body?.forceHistory === true;
@@ -641,8 +797,19 @@ async function startServer(): Promise<void> {
 
   app.post('/api/scanner/history-sync', (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
-    const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+    const regionId =
+      body.regionId !== undefined && body.regionId !== ''
+        ? parsePositiveInt(body.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const groupId = parseOptionalPositiveInt(body.groupId);
+    if (groupId === undefined) {
+      res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+      return;
+    }
     const limit = Number.isFinite(Number(body.limit)) ? Math.max(5, Math.min(200, Number(body.limit))) : 60;
     const explicitIds = Array.isArray(body.typeIds)
       ? body.typeIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
@@ -682,8 +849,19 @@ async function startServer(): Promise<void> {
   app.post('/api/scanner/liquidity', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
-      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const regionId =
+        body.regionId !== undefined && body.regionId !== ''
+          ? parsePositiveInt(body.regionId)
+          : getSettings().defaultRegionId;
+      if (regionId === null) {
+        res.status(400).json({ error: 'Ungültige Region-ID.' });
+        return;
+      }
+      const groupId = parseOptionalPositiveInt(body.groupId);
+      if (groupId === undefined) {
+        res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+        return;
+      }
       const days: ScannerDays = Number(body.days) === 14 ? 14 : 7;
       const bandRaw = String(body.band ?? 'pct5');
       const band: ScannerBandKey =
@@ -723,12 +901,24 @@ async function startServer(): Promise<void> {
   app.post('/api/scanner/shortage', (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
-      const refRegionId =
-        body.refRegionId != null && body.refRegionId !== '' && Number.isFinite(Number(body.refRegionId))
-          ? Number(body.refRegionId)
-          : null;
-      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const regionId =
+        body.regionId !== undefined && body.regionId !== ''
+          ? parsePositiveInt(body.regionId)
+          : getSettings().defaultRegionId;
+      if (regionId === null) {
+        res.status(400).json({ error: 'Ungültige Region-ID.' });
+        return;
+      }
+      const refRegionId = parseOptionalPositiveInt(body.refRegionId);
+      if (refRegionId === undefined) {
+        res.status(400).json({ error: 'Ungültige Referenz-Region-ID.' });
+        return;
+      }
+      const groupId = parseOptionalPositiveInt(body.groupId);
+      if (groupId === undefined) {
+        res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+        return;
+      }
       const days: ScannerDays = Number(body.days) === 14 ? 14 : 7;
       const bandRaw = String(body.band ?? 'pct5');
       const band: ScannerBandKey =
@@ -776,15 +966,21 @@ async function startServer(): Promise<void> {
       const scopeRaw = String(body.scope ?? 'all_scanned');
       const scope: 'all_scanned' | 'region_pair' | 'intra_region' =
         scopeRaw === 'region_pair' || scopeRaw === 'intra_region' ? scopeRaw : 'all_scanned';
-      const buyRegionId =
-        body.buyRegionId != null && body.buyRegionId !== '' && Number.isFinite(Number(body.buyRegionId))
-          ? Number(body.buyRegionId)
-          : null;
-      const sellRegionId =
-        body.sellRegionId != null && body.sellRegionId !== '' && Number.isFinite(Number(body.sellRegionId))
-          ? Number(body.sellRegionId)
-          : null;
-      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const buyRegionId = parseOptionalPositiveInt(body.buyRegionId);
+      if (buyRegionId === undefined) {
+        res.status(400).json({ error: 'Ungültige Einkaufs-Region-ID.' });
+        return;
+      }
+      const sellRegionId = parseOptionalPositiveInt(body.sellRegionId);
+      if (sellRegionId === undefined) {
+        res.status(400).json({ error: 'Ungültige Verkaufs-Region-ID.' });
+        return;
+      }
+      const groupId = parseOptionalPositiveInt(body.groupId);
+      if (groupId === undefined) {
+        res.status(400).json({ error: 'Ungültige Gruppen-ID.' });
+        return;
+      }
       const fees = parseFees(body);
       const excludeFlags = parseExcludeFromBody(body);
       const routeFlag: RouteFlag = body.routeFlag === 'shortest' ? 'shortest' : 'secure';
@@ -889,6 +1085,24 @@ async function startServer(): Promise<void> {
     res.status(200).end(buf);
   });
 
+  // Global error handler (returns clean JSON instead of HTML stack traces on malformed JSON or runtime errors)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status = (err as { status?: number })?.status;
+    if (status === 400 || err instanceof SyntaxError) {
+      res.status(400).json({ error: 'Ungültiges JSON-Format in der Anfrage.' });
+      return;
+    }
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: 'Interner Serverfehler.' });
+      return;
+    }
+    next(err);
+  });
+
   // Vite dev middleware vs static dist
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -918,6 +1132,9 @@ async function startServer(): Promise<void> {
   app.listen(PORT, bindHost, () => {
     console.log(`Cryo Ops läuft auf http://${bindHost === '0.0.0.0' ? 'localhost' : bindHost}:${PORT}`);
   });
+
+  process.once('SIGINT', () => cleanupAndExit(0));
+  process.once('SIGTERM', () => cleanupAndExit(0));
 }
 
 startServer().catch((err) => {

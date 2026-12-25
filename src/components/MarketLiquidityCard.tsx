@@ -1,7 +1,14 @@
 import { useMemo } from 'react';
 import { Activity, Info, RefreshCw } from 'lucide-react';
 import type { MarketItemDetail } from '../../shared/types.ts';
-import { formatIskCompactWithUnit, formatNumber, formatShortDate } from '../lib/format.ts';
+import { computeLiquidityMetrics } from '../../shared/tradingMath.ts';
+import {
+  formatIskCompactWithUnit,
+  formatNumber,
+  formatRatio,
+  formatShortDate,
+  formatTurnoverDays,
+} from '../lib/format.ts';
 
 export type LiquidityDays = 7 | 14;
 export type LiquidityBandKey = 'pct2' | 'pct5' | 'pct10' | 'all';
@@ -36,20 +43,6 @@ const formatDailyUnits = (val: number): string => {
     return `${val.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Stk`;
   }
   return `${val.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Stk`;
-};
-
-const formatRatio = (val: number | null): string => {
-  if (val == null || !Number.isFinite(val)) return '—';
-  if (val >= 100) return `${Math.round(val).toLocaleString('de-DE')}×`;
-  if (val >= 10) return `${val.toLocaleString('de-DE', { maximumFractionDigits: 1 })}×`;
-  return `${val.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}×`;
-};
-
-const formatTurnoverDays = (val: number | null): string => {
-  if (val == null || !Number.isFinite(val)) return '—';
-  if (val < 0.1) return '< 0,1 Tage';
-  if (val >= 100) return `${Math.round(val).toLocaleString('de-DE')} Tage`;
-  return `${val.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Tage`;
 };
 
 function rateTurnover(turnoverDays: number | null): {
@@ -170,23 +163,18 @@ export function MarketLiquidityCard({
   const bandMeta = BAND_OPTIONS.find((b) => b.key === band) ?? BAND_OPTIONS[1];
 
   const dailyVol = volumeStats.dailyVolume;
-  const sellLiquidity =
-    hasHistory && hasLiveOrders && dailyVol > 0 && activeBand.sellVolume > 0
-      ? dailyVol / activeBand.sellVolume
-      : null;
-  const sellTurnover =
-    hasHistory && hasLiveOrders && dailyVol > 0 && activeBand.sellVolume > 0
-      ? activeBand.sellVolume / dailyVol
-      : null;
-
-  const buyLiquidity =
-    hasHistory && hasLiveOrders && dailyVol > 0 && activeBand.buyVolume > 0
-      ? dailyVol / activeBand.buyVolume
-      : null;
-  const buyTurnover =
-    hasHistory && hasLiveOrders && dailyVol > 0 && activeBand.buyVolume > 0
-      ? activeBand.buyVolume / dailyVol
-      : null;
+  const sellMetrics =
+    hasHistory && hasLiveOrders
+      ? computeLiquidityMetrics(dailyVol, activeBand.sellVolume)
+      : { liquidity: null, turnoverDays: null };
+  const buyMetrics =
+    hasHistory && hasLiveOrders
+      ? computeLiquidityMetrics(dailyVol, activeBand.buyVolume)
+      : { liquidity: null, turnoverDays: null };
+  const sellLiquidity = sellMetrics.liquidity;
+  const sellTurnover = sellMetrics.turnoverDays;
+  const buyLiquidity = buyMetrics.liquidity;
+  const buyTurnover = buyMetrics.turnoverDays;
 
   const sellSharePct =
     allBand.sellVolume > 0 ? Math.min(100, (activeBand.sellVolume / allBand.sellVolume) * 100) : 0;

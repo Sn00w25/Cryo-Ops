@@ -40,6 +40,29 @@ export function formatIskShort(value: number | null | undefined): string {
   return nfDec2.format(value);
 }
 
+export function formatPct(value: number | null | undefined, signed = false): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  const sign = signed && value > 0.05 ? '+' : '';
+  return `${sign}${value.toLocaleString('de-DE', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })} %`;
+}
+
+export function formatRatio(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  if (value >= 100) return `${Math.round(value).toLocaleString('de-DE')}×`;
+  if (value >= 10) return `${value.toLocaleString('de-DE', { maximumFractionDigits: 1 })}×`;
+  return `${value.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}×`;
+}
+
+export function formatTurnoverDays(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  if (value < 0.1) return '< 0,1 Tage';
+  if (value >= 100) return `${Math.round(value).toLocaleString('de-DE')} Tage`;
+  return `${value.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} Tage`;
+}
+
 const STATION_ABBR: Array<[RegExp, string]> = [
   [/\bAssembly Plant\b/gi, 'AP'],
   [/\bBureau\b/gi, 'Bur.'],
@@ -383,13 +406,27 @@ export function computeFleetPayouts(
   };
 }
 
+const CSV_FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+/**
+ * Escapes a single CSV cell for semicolon-delimited UTF-8 spreadsheets and
+ * neutralizes spreadsheet formula prefixes on string cells.
+ */
+export function escapeCsvCell(value: string | number): string {
+  let s = String(value);
+  if (typeof value === 'string' && CSV_FORMULA_PREFIX_RE.test(s.trimStart())) {
+    s = `'${s}`;
+  }
+  if (/[;"\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
 export function exportCsv(filename: string, headers: string[], rows: Array<Array<string | number>>): void {
-  const esc = (v: string | number) => {
-    const s = String(v);
-    if (/[;"\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-    return s;
-  };
-  const csv = '\uFEFF' + [headers.map(esc).join(';'), ...rows.map((r) => r.map(esc).join(';'))].join('\n');
+  const csv =
+    '\uFEFF' +
+    [headers.map(escapeCsvCell).join(';'), ...rows.map((r) => r.map(escapeCsvCell).join(';'))].join('\n');
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

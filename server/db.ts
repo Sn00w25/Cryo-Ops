@@ -4,26 +4,23 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AppSettings,
-  ArbitrageScanResult,
   ExcludeFlags,
   FleetSession,
-  LiquidityScanResult,
   LootEntry,
   MarketGroup,
   MarketItem,
   PriceHistoryPoint,
   RegionInfo,
   RegionPriceQuote,
-  RouteFlag,
-  ScannerBandKey,
-  ScannerDays,
-  ScannerFeeConfig,
-  ScannerRegionScanInfo,
   SessionItemPrice,
-  ShortageScanResult,
   SourceFile,
 } from '../shared/types.ts';
-import { MARKET_ORDERS_TTL_MS } from '../shared/types.ts';
+import {
+  calcMedian,
+  computeBandDepth,
+  maxPositive,
+  minPositive,
+} from '../shared/tradingMath.ts';
 
 export const ROOT_DIR = process.env.CRYO_OPS_HOME
   ? path.resolve(process.env.CRYO_OPS_HOME)
@@ -168,6 +165,7 @@ export function getDb(): DatabaseSync {
       entry_count INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (session_id) REFERENCES fleet_sessions(id) ON DELETE CASCADE
     );
+    CREATE INDEX IF NOT EXISTS idx_sf_session ON source_files(session_id);
 
     CREATE TABLE IF NOT EXISTS loot_entries (
       id TEXT PRIMARY KEY,
@@ -241,6 +239,7 @@ export function getDb(): DatabaseSync {
       PRIMARY KEY (region_id, type_id, date)
     );
     CREATE INDEX IF NOT EXISTS idx_ph_lookup ON price_history(region_id, type_id, date DESC);
+    CREATE INDEX IF NOT EXISTS idx_ph_region_date ON price_history(region_id, date);
 
     CREATE TABLE IF NOT EXISTS order_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +255,7 @@ export function getDb(): DatabaseSync {
       is_player_structure INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_os_lookup ON order_snapshots(region_id, type_id, fetched_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_os_fetched ON order_snapshots(fetched_at);
 
     CREATE TABLE IF NOT EXISTS region_price_quotes (
       type_id INTEGER NOT NULL,
@@ -1051,15 +1051,17 @@ export function resolveBestItemPrice(
       is_player_structure: number;
     }>;
 
-    const buys = orders
-      .filter((o) => !isOrderExcluded(o.security_status, o.is_player_structure === 1, excludeFlags))
-      .map((o) => o.price);
-    if (buys.length > 0) {
+    const bestBuy = maxPositive(
+      orders
+        .filter((o) => !isOrderExcluded(o.security_status, o.is_player_structure === 1, excludeFlags))
+        .map((o) => o.price),
+    );
+    if (bestBuy !== null) {
       return {
         itemName,
         typeId,
         regionId,
-        unitPrice: Math.max(...buys),
+        unitPrice: bestBuy,
         source: 'order_buy',
         updatedAt: latest.max_at,
       };
@@ -1258,20 +1260,25 @@ export function listMarketGroups(): MarketGroup[] {
 }
 
 export function getDescendantGroupIds(rootGroupId: number): number[] {
-  const all = listMarketGroups();
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT market_group_id, parent_group_id FROM market_groups`)
+    .all() as Array<{ market_group_id: number; parent_group_id: number | null }>;
+
   const childrenMap = new Map<number, number[]>();
-  for (const g of all) {
-    if (g.parentGroupId != null) {
-      const list = childrenMap.get(g.parentGroupId) ?? [];
-      list.push(g.marketGroupId);
-      childrenMap.set(g.parentGroupId, list);
+  for (const g of rows) {
+    if (g.parent_group_id != null) {
+      const list = childrenMap.get(g.parent_group_id) ?? [];
+      list.push(g.market_group_id);
+      childrenMap.set(g.parent_group_id, list);
     }
   }
   const result: number[] = [];
   const queue = [rootGroupId];
   const seen = new Set<number>();
-  while (queue.length > 0) {
-    const id = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const id = queue[head++];
     if (seen.has(id)) continue;
     seen.add(id);
     result.push(id);
@@ -1280,6 +1287,187 @@ export function getDescendantGroupIds(rootGroupId: number): number[] {
     }
   }
   return result;
+}
+
+/**
+ * Batch-enriches up to 500 market items in O(1) SQL queries instead of O(N) per-item queries.
+ */
+function enrichMarketItemsBatch(
+  rows: Array<{
+    type_id: number;
+    name: string;
+    market_group_id: number | null;
+    group_name: string | null;
+  }>,
+  regionId: number,
+  excludeFlags: ExcludeFlags,
+): MarketItem[] {
+  if (rows.length === 0) return [];
+  const db = getDb();
+  const typeIds = rows.map((r) => r.type_id);
+
+  const cutoff30 = new Date();
+  cutoff30.setUTCDate(cutoff30.getUTCDate() - 30);
+  const cutoff30Date = cutoff30.toISOString().slice(0, 10);
+  const cutoff30Iso = cutoff30.toISOString();
+
+  // 1. Batch-load recent price_history rows (last 30 days)
+  const histByType = new Map<number, Map<string, { date: string; average: number; volume: number }>>();
+  for (let i = 0; i < typeIds.length; i += 400) {
+    const chunk = typeIds.slice(i, i + 400);
+    const hRows = db
+      .prepare(`
+        SELECT type_id, date, average, volume
+        FROM price_history
+        WHERE region_id = ? AND type_id IN (${chunk.map(() => '?').join(',')}) AND date >= ?
+      `)
+      .all(regionId, ...chunk, cutoff30Date) as Array<{
+      type_id: number;
+      date: string;
+      average: number;
+      volume: number;
+    }>;
+    for (const h of hRows) {
+      let byDate = histByType.get(h.type_id);
+      if (!byDate) {
+        byDate = new Map();
+        histByType.set(h.type_id, byDate);
+      }
+      byDate.set(h.date, { date: h.date, average: h.average, volume: h.volume });
+    }
+  }
+
+  // 2. Batch-load live daily fallback points from order_snapshots (last 30 days)
+  for (let i = 0; i < typeIds.length; i += 400) {
+    const chunk = typeIds.slice(i, i + 400);
+    const liveRows = db
+      .prepare(`
+        SELECT
+          type_id,
+          substr(fetched_at, 1, 10) AS day,
+          fetched_at,
+          MIN(CASE WHEN is_buy = 0 THEN price END) AS sell_min,
+          MAX(CASE WHEN is_buy = 1 THEN price END) AS buy_max,
+          SUM(volume_remain) AS total_vol
+        FROM order_snapshots
+        WHERE region_id = ? AND type_id IN (${chunk.map(() => '?').join(',')}) AND fetched_at >= ?
+        GROUP BY type_id, day, fetched_at
+      `)
+      .all(regionId, ...chunk, cutoff30Iso) as Array<{
+      type_id: number;
+      day: string;
+      fetched_at: string;
+      sell_min: number | null;
+      buy_max: number | null;
+      total_vol: number | null;
+    }>;
+
+    const liveAcc = new Map<string, { typeId: number; day: string; sum: number; cnt: number; maxVol: number }>();
+    for (const r of liveRows) {
+      const sell = r.sell_min != null && r.sell_min > 0 ? Number(r.sell_min) : null;
+      const buy = r.buy_max != null && r.buy_max > 0 ? Number(r.buy_max) : null;
+      const mid = sell != null && buy != null ? (sell + buy) / 2 : (sell ?? buy);
+      if (mid == null || !Number.isFinite(mid) || mid <= 0) continue;
+      const key = `${r.type_id}:${r.day}`;
+      let b = liveAcc.get(key);
+      if (!b) {
+        b = { typeId: r.type_id, day: r.day, sum: 0, cnt: 0, maxVol: 0 };
+        liveAcc.set(key, b);
+      }
+      b.sum += mid;
+      b.cnt += 1;
+      const vol = Number(r.total_vol ?? 0);
+      if (vol > b.maxVol) b.maxVol = vol;
+    }
+
+    for (const b of liveAcc.values()) {
+      let byDate = histByType.get(b.typeId);
+      if (!byDate) {
+        byDate = new Map();
+        histByType.set(b.typeId, byDate);
+      }
+      if (!byDate.has(b.day)) {
+        byDate.set(b.day, { date: b.day, average: b.sum / b.cnt, volume: b.maxVol });
+      }
+    }
+  }
+
+  // 3. Batch-load latest order_snapshots per type_id using a single CTE
+  const latestMap = new Map<
+    number,
+    { lastSnapshotAt: string; sellMin: number | null; buyMax: number | null; orderCount: number }
+  >();
+  for (let i = 0; i < typeIds.length; i += 400) {
+    const chunk = typeIds.slice(i, i + 400);
+    const snapRows = db
+      .prepare(`
+        WITH latest AS (
+          SELECT type_id, MAX(fetched_at) AS max_at
+          FROM order_snapshots
+          WHERE region_id = ? AND type_id IN (${chunk.map(() => '?').join(',')})
+          GROUP BY type_id
+        )
+        SELECT o.type_id, o.fetched_at, o.is_buy, o.price, o.security_status, o.is_player_structure
+        FROM order_snapshots o
+        JOIN latest l ON l.type_id = o.type_id AND l.max_at = o.fetched_at
+        WHERE o.region_id = ?
+      `)
+      .all(regionId, ...chunk, regionId) as Array<{
+      type_id: number;
+      fetched_at: string;
+      is_buy: number;
+      price: number;
+      security_status: number | null;
+      is_player_structure: number;
+    }>;
+
+    for (const o of snapRows) {
+      let agg = latestMap.get(o.type_id);
+      if (!agg) {
+        agg = { lastSnapshotAt: o.fetched_at, sellMin: null, buyMax: null, orderCount: 0 };
+        latestMap.set(o.type_id, agg);
+      }
+      if (isOrderExcluded(o.security_status, o.is_player_structure === 1, excludeFlags)) continue;
+      agg.orderCount += 1;
+      if (o.is_buy === 0) {
+        if (agg.sellMin === null || o.price < agg.sellMin) agg.sellMin = o.price;
+      } else {
+        if (agg.buyMax === null || o.price > agg.buyMax) agg.buyMax = o.price;
+      }
+    }
+  }
+
+  const avgOf = (slice: Array<{ average: number }>) =>
+    slice.length === 0 ? null : slice.reduce((acc, h) => acc + h.average, 0) / slice.length;
+
+  return rows.map((r) => {
+    const byDate = histByType.get(r.type_id);
+    const hist = byDate
+      ? Array.from(byDate.values())
+          .sort((a, b) => b.date.localeCompare(a.date))
+          .slice(0, 30)
+      : [];
+    const snap = latestMap.get(r.type_id);
+    return {
+      typeId: r.type_id,
+      name: r.name,
+      marketGroupId: r.market_group_id,
+      groupName: r.group_name ?? undefined,
+      latestAvg: hist[0]?.average ?? null,
+      avg5d: avgOf(hist.slice(0, 5)),
+      avg15d: avgOf(hist.slice(0, 15)),
+      avg30d: avgOf(hist),
+      median5d: calcMedian(hist.slice(0, 5).map((h) => h.average)),
+      median30d: calcMedian(hist.map((h) => h.average)),
+      latestVolume: hist[0]?.volume ?? null,
+      historyDays: hist.length,
+      lastHistoryDate: hist[0]?.date ?? null,
+      lastSnapshotAt: snap?.lastSnapshotAt ?? null,
+      sellMin: snap?.sellMin ?? null,
+      buyMax: snap?.buyMax ?? null,
+      orderCount: snap?.orderCount ?? 0,
+    };
+  });
 }
 
 export function searchMarketItems(params: {
@@ -1291,7 +1479,7 @@ export function searchMarketItems(params: {
   limit?: number;
 }): MarketItem[] {
   const db = getDb();
-  const limit = Math.min(params.limit ?? 200, 500);
+  const limit = Math.min(Math.max(params.limit ?? 200, 1), 500);
   const where: string[] = [];
   const args: Array<string | number> = [];
 
@@ -1331,9 +1519,7 @@ export function searchMarketItems(params: {
     group_name: string | null;
   }>;
 
-  const items = rows.map((r) =>
-    enrichMarketItem(r.type_id, r.name, r.market_group_id, r.group_name ?? undefined, params.regionId, params.excludeFlags),
-  );
+  const items = enrichMarketItemsBatch(rows, params.regionId, params.excludeFlags);
   if (params.typeIds && params.typeIds.length > 0) {
     const order = new Map(params.typeIds.map((id, idx) => [id, idx]));
     items.sort((a, b) => (order.get(a.typeId) ?? 9999) - (order.get(b.typeId) ?? 9999));
@@ -1358,14 +1544,7 @@ export function getMarketItemById(
     | { type_id: number; name: string; market_group_id: number | null; group_name: string | null }
     | undefined;
   if (!row) return null;
-  return enrichMarketItem(
-    row.type_id,
-    row.name,
-    row.market_group_id,
-    row.group_name ?? undefined,
-    regionId,
-    excludeFlags,
-  );
+  return enrichMarketItemsBatch([row], regionId, excludeFlags)[0] ?? null;
 }
 
 export function enrichMarketItem(
@@ -1376,70 +1555,11 @@ export function enrichMarketItem(
   regionId: number,
   excludeFlags: ExcludeFlags,
 ): MarketItem {
-  const db = getDb();
-  const hist = getItemPriceHistory(regionId, typeId, 30).reverse();
-
-  const avgOf = (slice: typeof hist) =>
-    slice.length === 0 ? null : slice.reduce((acc, h) => acc + h.average, 0) / slice.length;
-
-  const medianOf = (slice: typeof hist) => {
-    const vals = slice
-      .map((h) => h.average)
-      .filter((v) => Number.isFinite(v) && v > 0)
-      .sort((a, b) => a - b);
-    if (vals.length === 0) return null;
-    const mid = Math.floor(vals.length / 2);
-    return vals.length % 2 === 0 ? (vals[mid - 1] + vals[mid]) / 2 : vals[mid];
-  };
-
-  const latest = db
-    .prepare(`SELECT MAX(fetched_at) AS max_at FROM order_snapshots WHERE region_id = ? AND type_id = ?`)
-    .get(regionId, typeId) as { max_at: string | null };
-
-  let sellMin: number | null = null;
-  let buyMax: number | null = null;
-  let orderCount = 0;
-
-  if (latest?.max_at) {
-    const orders = db
-      .prepare(`
-        SELECT is_buy, price, security_status, is_player_structure
-        FROM order_snapshots
-        WHERE region_id = ? AND type_id = ? AND fetched_at = ?
-      `)
-      .all(regionId, typeId, latest.max_at) as Array<{
-      is_buy: number;
-      price: number;
-      security_status: number | null;
-      is_player_structure: number;
-    }>;
-    const filtered = orders.filter((o) => !isOrderExcluded(o.security_status, o.is_player_structure === 1, excludeFlags));
-    orderCount = filtered.length;
-    const sells = filtered.filter((o) => o.is_buy === 0).map((o) => o.price);
-    const buys = filtered.filter((o) => o.is_buy === 1).map((o) => o.price);
-    if (sells.length > 0) sellMin = Math.min(...sells);
-    if (buys.length > 0) buyMax = Math.max(...buys);
-  }
-
-  return {
-    typeId,
-    name,
-    marketGroupId,
-    groupName,
-    latestAvg: hist[0]?.average ?? null,
-    avg5d: avgOf(hist.slice(0, 5)),
-    avg15d: avgOf(hist.slice(0, 15)),
-    avg30d: avgOf(hist),
-    median5d: medianOf(hist.slice(0, 5)),
-    median30d: medianOf(hist),
-    latestVolume: hist[0]?.volume ?? null,
-    historyDays: hist.length,
-    lastHistoryDate: hist[0]?.date ?? null,
-    lastSnapshotAt: latest?.max_at ?? null,
-    sellMin,
-    buyMax,
-    orderCount,
-  };
+  return enrichMarketItemsBatch(
+    [{ type_id: typeId, name, market_group_id: marketGroupId, group_name: groupName ?? null }],
+    regionId,
+    excludeFlags,
+  )[0];
 }
 
 function getLiveDailyHistoryPoints(regionId: number, typeId: number): PriceHistoryPoint[] {
@@ -1505,15 +1625,18 @@ function getLiveDailyHistoryPoints(regionId: number, typeId: number): PriceHisto
     if (cnt > bucket.maxCount) bucket.maxCount = cnt;
   }
 
-  return Array.from(byDay.entries()).map(([date, b]) => ({
-    date,
-    average: b.mids.reduce((acc, v) => acc + v, 0) / b.mids.length,
-    highest: Math.max(...b.highs),
-    lowest: Math.min(...b.lows),
-    volume: b.maxVol,
-    orderCount: b.maxCount,
-    source: 'live',
-  }));
+  return Array.from(byDay.entries()).map(([date, b]) => {
+    const avg = b.mids.reduce((acc, v) => acc + v, 0) / b.mids.length;
+    return {
+      date,
+      average: avg,
+      highest: maxPositive(b.highs) ?? avg,
+      lowest: minPositive(b.lows) ?? avg,
+      volume: b.maxVol,
+      orderCount: b.maxCount,
+      source: 'live',
+    };
+  });
 }
 
 export function getItemPriceHistory(regionId: number, typeId: number, maxDays = 500): PriceHistoryPoint[] {
@@ -1757,8 +1880,8 @@ export function getItemSnapshots(
     const totalVolume = filtered.reduce((sum, o) => sum + o.volume_remain, 0);
     return {
       fetchedAt,
-      sellMin: sells.length ? Math.min(...sells) : null,
-      buyMax: buys.length ? Math.max(...buys) : null,
+      sellMin: minPositive(sells),
+      buyMax: maxPositive(buys),
       sellAvg: sells.length ? sells.reduce((a, b) => a + b, 0) / sells.length : null,
       buyAvg: buys.length ? buys.reduce((a, b) => a + b, 0) / buys.length : null,
       orderCount: filtered.length,
@@ -1817,31 +1940,21 @@ export function getItemSnapshots(
 
   const sells = sellRows.map((o) => o.price);
   const buys = buyRows.map((o) => o.price);
-  const sellMin = sells.length ? Math.min(...sells) : null;
-  const buyMax = buys.length ? Math.max(...buys) : null;
+  const sellMin = minPositive(sells);
+  const buyMax = maxPositive(buys);
+
+  const sellOrderVolumes = sellRows.map((o) => ({ price: o.price, volumeRemain: o.volume_remain }));
+  const buyOrderVolumes = buyRows.map((o) => ({ price: o.price, volumeRemain: o.volume_remain }));
 
   const computeBand = (pct: number | null) => {
-    let sellVolume = 0;
-    let sellOrderCount = 0;
-    const sellCap = pct != null && sellMin != null ? sellMin * (1 + pct) : null;
-    for (const o of sellRows) {
-      if (sellCap == null || o.price <= sellCap) {
-        sellVolume += o.volume_remain;
-        sellOrderCount += 1;
-      }
-    }
-
-    let buyVolume = 0;
-    let buyOrderCount = 0;
-    const buyFloor = pct != null && buyMax != null ? buyMax * (1 - pct) : null;
-    for (const o of buyRows) {
-      if (buyFloor == null || o.price >= buyFloor) {
-        buyVolume += o.volume_remain;
-        buyOrderCount += 1;
-      }
-    }
-
-    return { sellVolume, sellOrderCount, buyVolume, buyOrderCount };
+    const s = computeBandDepth(sellOrderVolumes, sellMin, 'sell', pct);
+    const b = computeBandDepth(buyOrderVolumes, buyMax, 'buy', pct);
+    return {
+      sellVolume: s.volume,
+      sellOrderCount: s.orderCount,
+      buyVolume: b.volume,
+      buyOrderCount: b.orderCount,
+    };
   };
 
   return {
@@ -2000,1229 +2113,17 @@ function seedInitialDemoSessionIfEmpty(db: DatabaseSync): void {
   }
 }
 
-// ============================================================================
-// Market Scanner Storage, Route Cache & Query Engine
-// ============================================================================
+// Re-export extracted Market Scanner database & query engine for clean module facade
+export {
+  getCachedRouteJumps,
+  getCachedRouteJumpsMap,
+  getScannerCandidateTypeIds,
+  getScannerRegionScans,
+  runArbitrageScanQuery,
+  runLiquidityScanQuery,
+  runShortageScanQuery,
+  saveRegionBulkOrders,
+  upsertRouteJumps,
+} from './scannerDb.ts';
 
-export function saveRegionBulkOrders(
-  regionId: number,
-  orders: Array<{
-    typeId: number;
-    isBuy: boolean;
-    price: number;
-    volumeRemain: number;
-    locationId: number;
-    systemId: number;
-    securityStatus: number | null;
-    isPlayerStructure: boolean;
-  }>,
-  pages: number,
-): { orderCount: number; itemCount: number; scannedAt: string } {
-  const db = getDb();
-  const scannedAt = new Date().toISOString();
-  const typeSet = new Set<number>();
-  const insert = db.prepare(`
-    INSERT INTO scanner_region_orders
-      (region_id, type_id, is_buy, price, volume_remain, location_id, system_id, security_status, is_player_structure)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  db.exec('BEGIN');
-  try {
-    db.prepare(`DELETE FROM scanner_region_orders WHERE region_id = ?`).run(regionId);
-    for (const o of orders) {
-      typeSet.add(o.typeId);
-      insert.run(
-        regionId,
-        o.typeId,
-        o.isBuy ? 1 : 0,
-        o.price,
-        o.volumeRemain,
-        o.locationId,
-        o.systemId,
-        o.securityStatus,
-        o.isPlayerStructure ? 1 : 0,
-      );
-    }
-    db.prepare(`
-      INSERT INTO scanner_region_scans (region_id, scanned_at, order_count, item_count, pages)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(region_id) DO UPDATE SET
-        scanned_at = excluded.scanned_at,
-        order_count = excluded.order_count,
-        item_count = excluded.item_count,
-        pages = excluded.pages
-    `).run(regionId, scannedAt, orders.length, typeSet.size, pages);
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-
-  return { orderCount: orders.length, itemCount: typeSet.size, scannedAt };
-}
-
-export function getScannerRegionScans(): ScannerRegionScanInfo[] {
-  const db = getDb();
-  const nowMs = Date.now();
-  const rows = db
-    .prepare(`
-      SELECT
-        r.region_id,
-        r.name,
-        r.hub_name,
-        r.is_hub,
-        s.scanned_at,
-        COALESCE(s.order_count, 0) AS order_count,
-        COALESCE(s.item_count, 0) AS item_count,
-        COALESCE(s.pages, 0) AS pages
-      FROM regions r
-      LEFT JOIN scanner_region_scans s ON s.region_id = r.region_id
-      WHERE r.region_id >= 10000000 AND r.region_id < 11000000
-      ORDER BY r.is_hub DESC, s.scanned_at DESC, r.name ASC
-    `)
-    .all() as Array<{
-    region_id: number;
-    name: string;
-    hub_name: string | null;
-    is_hub: number;
-    scanned_at: string | null;
-    order_count: number;
-    item_count: number;
-    pages: number;
-  }>;
-
-  return rows.map((r) => {
-    const parsed = r.scanned_at ? Date.parse(r.scanned_at) : NaN;
-    const fresh = Number.isFinite(parsed) && nowMs - parsed < MARKET_ORDERS_TTL_MS;
-    return {
-      regionId: r.region_id,
-      regionName: r.name,
-      hubName: r.hub_name ?? undefined,
-      isHub: r.is_hub === 1,
-      scannedAt: r.scanned_at,
-      orderCount: Number(r.order_count ?? 0),
-      itemCount: Number(r.item_count ?? 0),
-      pages: Number(r.pages ?? 0),
-      fresh,
-    };
-  });
-}
-
-export function getCachedRouteJumps(
-  originSystemId: number,
-  destSystemId: number,
-  flag: RouteFlag,
-): number | null {
-  if (originSystemId === destSystemId) return 0;
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT jumps FROM system_routes WHERE origin_system_id = ? AND destination_system_id = ? AND route_flag = ?`,
-    )
-    .get(originSystemId, destSystemId, flag) as { jumps: number } | undefined;
-  return row ? Number(row.jumps) : null;
-}
-
-export function getCachedRouteJumpsMap(
-  pairs: Array<{ origin: number; dest: number }>,
-  flag: RouteFlag,
-): Map<string, number> {
-  const result = new Map<string, number>();
-  const db = getDb();
-  const stmt = db.prepare(
-    `SELECT jumps FROM system_routes WHERE origin_system_id = ? AND destination_system_id = ? AND route_flag = ?`,
-  );
-  for (const p of pairs) {
-    const key = `${p.origin}:${p.dest}`;
-    if (result.has(key)) continue;
-    if (p.origin === p.dest) {
-      result.set(key, 0);
-      continue;
-    }
-    const row = stmt.get(p.origin, p.dest, flag) as { jumps: number } | undefined;
-    if (row) {
-      result.set(key, Number(row.jumps));
-    }
-  }
-  return result;
-}
-
-export function upsertRouteJumps(
-  entries: Array<{ originSystemId: number; destinationSystemId: number; routeFlag: RouteFlag; jumps: number }>,
-): void {
-  if (entries.length === 0) return;
-  const db = getDb();
-  const now = new Date().toISOString();
-  const stmt = db.prepare(`
-    INSERT INTO system_routes (origin_system_id, destination_system_id, route_flag, jumps, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(origin_system_id, destination_system_id, route_flag) DO UPDATE SET
-      jumps = excluded.jumps,
-      updated_at = excluded.updated_at
-  `);
-  db.exec('BEGIN');
-  try {
-    for (const e of entries) {
-      stmt.run(e.originSystemId, e.destinationSystemId, e.routeFlag, e.jumps, now);
-      // Routes in EVE are undirected graphs between stargates
-      stmt.run(e.destinationSystemId, e.originSystemId, e.routeFlag, e.jumps, now);
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-export function getScannerCandidateTypeIds(params: {
-  regionId: number;
-  groupId?: number | null;
-  limit?: number;
-}): number[] {
-  const db = getDb();
-  const limit = Math.min(Math.max(params.limit ?? 80, 1), 300);
-
-  if (params.groupId != null) {
-    const gids = getDescendantGroupIds(params.groupId);
-    if (gids.length === 0) return [];
-    // Prefer items that actually have active orders in the bulk scan for this region
-    const hasBulk = db
-      .prepare(`SELECT 1 FROM scanner_region_scans WHERE region_id = ?`)
-      .get(params.regionId);
-    if (hasBulk) {
-      const rows = db
-        .prepare(`
-          SELECT o.type_id, COUNT(*) AS order_cnt
-          FROM scanner_region_orders o
-          JOIN item_types t ON t.type_id = o.type_id
-          WHERE o.region_id = ? AND t.market_group_id IN (${gids.map(() => '?').join(',')})
-          GROUP BY o.type_id
-          ORDER BY order_cnt DESC
-          LIMIT ?
-        `)
-        .all(params.regionId, ...gids, limit) as Array<{ type_id: number }>;
-      if (rows.length > 0) return rows.map((r) => r.type_id);
-    }
-    const fallback = db
-      .prepare(`
-        SELECT type_id FROM item_types
-        WHERE market_group_id IN (${gids.map(() => '?').join(',')})
-        ORDER BY name ASC
-        LIMIT ?
-      `)
-      .all(...gids, limit) as Array<{ type_id: number }>;
-    return fallback.map((r) => r.type_id);
-  }
-
-  // Without a group filter, pick the most active items (most orders) in the region bulk scan
-  const rows = db
-    .prepare(`
-      SELECT type_id, COUNT(*) AS order_cnt
-      FROM scanner_region_orders
-      WHERE region_id = ?
-      GROUP BY type_id
-      ORDER BY order_cnt DESC
-      LIMIT ?
-    `)
-    .all(params.regionId, limit) as Array<{ type_id: number }>;
-  return rows.map((r) => r.type_id);
-}
-
-function buildExcludeSql(alias: string, flags: ExcludeFlags): string {
-  const parts: string[] = [];
-  if (flags.playerStations) parts.push(`${alias}.is_player_structure = 0`);
-  if (flags.npcStations) parts.push(`${alias}.is_player_structure = 1`);
-  if (flags.highsec) parts.push(`(${alias}.security_status IS NULL OR ${alias}.security_status < 0.45)`);
-  if (flags.lowsec) parts.push(`(${alias}.security_status IS NULL OR ${alias}.security_status <= 0.0 OR ${alias}.security_status >= 0.45)`);
-  if (flags.nullsec) parts.push(`(${alias}.security_status IS NULL OR ${alias}.security_status > 0.0)`);
-  return parts.length > 0 ? ` AND ${parts.join(' AND ')}` : '';
-}
-
-function getBandPct(band: ScannerBandKey): number | null {
-  if (band === 'pct2') return 0.02;
-  if (band === 'pct5') return 0.05;
-  if (band === 'pct10') return 0.1;
-  return null;
-}
-
-type RawRegionOrderRow = {
-  region_id: number;
-  type_id: number;
-  is_buy: number;
-  price: number;
-  volume_remain: number;
-  location_id: number;
-  system_id: number;
-  security_status: number | null;
-  is_player_structure: number;
-};
-
-function loadRegionOrdersForScanner(
-  regionId: number,
-  excludeFlags: ExcludeFlags,
-  groupTypeIds: Set<number> | null,
-): { rows: RawRegionOrderRow[]; source: 'bulk' | 'snapshot'; scannedAt: string | null } {
-  const db = getDb();
-  const scanMeta = db
-    .prepare(`SELECT scanned_at FROM scanner_region_scans WHERE region_id = ?`)
-    .get(regionId) as { scanned_at: string } | undefined;
-
-  const exclSql = buildExcludeSql('o', excludeFlags);
-
-  if (scanMeta) {
-    let rows: RawRegionOrderRow[];
-    if (groupTypeIds && groupTypeIds.size > 0) {
-      const ids = Array.from(groupTypeIds);
-      rows = [];
-      for (let i = 0; i < ids.length; i += 400) {
-        const chunk = ids.slice(i, i + 400);
-        const part = db
-          .prepare(`
-            SELECT o.region_id, o.type_id, o.is_buy, o.price, o.volume_remain,
-                   o.location_id, o.system_id, o.security_status, o.is_player_structure
-            FROM scanner_region_orders o
-            WHERE o.region_id = ? AND o.type_id IN (${chunk.map(() => '?').join(',')})${exclSql}
-          `)
-          .all(regionId, ...chunk) as RawRegionOrderRow[];
-        rows.push(...part);
-      }
-    } else {
-      rows = db
-        .prepare(`
-          SELECT o.region_id, o.type_id, o.is_buy, o.price, o.volume_remain,
-                 o.location_id, o.system_id, o.security_status, o.is_player_structure
-          FROM scanner_region_orders o
-          WHERE o.region_id = ?${exclSql}
-        `)
-        .all(regionId) as RawRegionOrderRow[];
-    }
-    return { rows, source: 'bulk', scannedAt: scanMeta.scanned_at };
-  }
-
-  // Seamless fallback to latest per-item order_snapshots when no bulk scan exists yet
-  const rows = db
-    .prepare(`
-      WITH latest AS (
-        SELECT type_id, MAX(fetched_at) AS max_at
-        FROM order_snapshots
-        WHERE region_id = ?
-        GROUP BY type_id
-      )
-      SELECT o.region_id, o.type_id, o.is_buy, o.price, o.volume_remain,
-             o.location_id, o.system_id, o.security_status, o.is_player_structure
-      FROM order_snapshots o
-      JOIN latest l ON l.type_id = o.type_id AND l.max_at = o.fetched_at
-      WHERE o.region_id = ?${exclSql}
-    `)
-    .all(regionId, regionId) as RawRegionOrderRow[];
-
-  const filtered = groupTypeIds ? rows.filter((r) => groupTypeIds.has(r.type_id)) : rows;
-  return { rows: filtered, source: 'snapshot', scannedAt: null };
-}
-
-function getGroupTypeIdSet(groupId: number | null | undefined): Set<number> | null {
-  if (groupId == null) return null;
-  const gids = getDescendantGroupIds(groupId);
-  if (gids.length === 0) return new Set<number>();
-  const db = getDb();
-  const rows = db
-    .prepare(`SELECT type_id FROM item_types WHERE market_group_id IN (${gids.map(() => '?').join(',')})`)
-    .all(...gids) as Array<{ type_id: number }>;
-  return new Set(rows.map((r) => r.type_id));
-}
-
-function getItemMetaMap(typeIds: number[]): Map<number, { name: string; groupName?: string }> {
-  const map = new Map<number, { name: string; groupName?: string }>();
-  const unique = Array.from(new Set(typeIds));
-  if (unique.length === 0) return map;
-  const db = getDb();
-  for (let i = 0; i < unique.length; i += 400) {
-    const chunk = unique.slice(i, i + 400);
-    const rows = db
-      .prepare(`
-        SELECT t.type_id, t.name, g.name AS group_name
-        FROM item_types t
-        LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
-        WHERE t.type_id IN (${chunk.map(() => '?').join(',')})
-      `)
-      .all(...chunk) as Array<{ type_id: number; name: string; group_name: string | null }>;
-    for (const r of rows) {
-      map.set(r.type_id, { name: r.name, groupName: r.group_name ?? undefined });
-    }
-  }
-  return map;
-}
-
-function getRegionNameMap(): Map<number, string> {
-  const map = new Map<number, string>();
-  for (const r of getRegions()) {
-    map.set(r.regionId, r.hubName ? `${r.name} (${r.hubName})` : r.name);
-  }
-  return map;
-}
-
-function loadRollingHistoryStats(
-  regionId: number,
-  days: ScannerDays,
-  typeIdsFilter?: Set<number> | null,
-): Map<
-  number,
-  {
-    dailyVolume: number;
-    dailyIskVolume: number;
-    avgPrice: number;
-    medianPrice: number | null;
-    activeDays: number;
-  }
-> {
-  const db = getDb();
-  const cutoff = new Date();
-  cutoff.setUTCDate(cutoff.getUTCDate() - Math.max(days, 14));
-  const cutoffAllStr = cutoff.toISOString().slice(0, 10);
-
-  const windowCutoff = new Date();
-  windowCutoff.setUTCDate(windowCutoff.getUTCDate() - days);
-  const windowCutoffStr = windowCutoff.toISOString().slice(0, 10);
-
-  const rows = db
-    .prepare(`
-      SELECT type_id, date, average, volume
-      FROM price_history
-      WHERE region_id = ? AND date >= ?
-    `)
-    .all(regionId, cutoffAllStr) as Array<{
-    type_id: number;
-    date: string;
-    average: number;
-    volume: number;
-  }>;
-
-  const grouped = new Map<
-    number,
-    {
-      volSum: number;
-      iskSum: number;
-      activeDays: number;
-      medianPrices: number[];
-    }
-  >();
-
-  for (const r of rows) {
-    if (typeIdsFilter && !typeIdsFilter.has(r.type_id)) continue;
-    let entry = grouped.get(r.type_id);
-    if (!entry) {
-      entry = { volSum: 0, iskSum: 0, activeDays: 0, medianPrices: [] };
-      grouped.set(r.type_id, entry);
-    }
-    if (r.average > 0) entry.medianPrices.push(r.average);
-    if (r.date >= windowCutoffStr) {
-      entry.volSum += r.volume;
-      entry.iskSum += r.volume * r.average;
-      if (r.volume > 0) entry.activeDays += 1;
-    }
-  }
-
-  const out = new Map<
-    number,
-    {
-      dailyVolume: number;
-      dailyIskVolume: number;
-      avgPrice: number;
-      medianPrice: number | null;
-      activeDays: number;
-    }
-  >();
-
-  for (const [tid, g] of grouped.entries()) {
-    const dailyVolume = g.volSum / days;
-    const dailyIskVolume = g.iskSum / days;
-    const avgPrice = g.volSum > 0 ? g.iskSum / g.volSum : 0;
-    const sorted = g.medianPrices.sort((a, b) => a - b);
-    const medianPrice =
-      sorted.length === 0
-        ? null
-        : sorted.length % 2 === 0
-          ? (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2
-          : sorted[Math.floor(sorted.length / 2)];
-    out.set(tid, {
-      dailyVolume,
-      dailyIskVolume,
-      avgPrice,
-      medianPrice,
-      activeDays: g.activeDays,
-    });
-  }
-
-  return out;
-}
-
-export function runLiquidityScanQuery(params: {
-  regionId: number;
-  groupId?: number | null;
-  days: ScannerDays;
-  band: ScannerBandKey;
-  fees: ScannerFeeConfig;
-  excludeFlags: ExcludeFlags;
-  minDailyIsk?: number;
-  minNetMarginPct?: number;
-  maxTurnoverDays?: number | null;
-  minDailyVolume?: number;
-  limit?: number;
-}): {
-  results: LiquidityScanResult[];
-  meta: {
-    source: 'bulk' | 'snapshot';
-    scannedAt: string | null;
-    itemsWithOrders: number;
-    itemsWithHistory: number;
-  };
-} {
-  const groupSet = getGroupTypeIdSet(params.groupId);
-  const { rows, source, scannedAt } = loadRegionOrdersForScanner(params.regionId, params.excludeFlags, groupSet);
-  const histMap = loadRollingHistoryStats(params.regionId, params.days, groupSet);
-
-  const byType = new Map<number, { sells: RawRegionOrderRow[]; buys: RawRegionOrderRow[] }>();
-  for (const r of rows) {
-    let bucket = byType.get(r.type_id);
-    if (!bucket) {
-      bucket = { sells: [], buys: [] };
-      byType.set(r.type_id, bucket);
-    }
-    if (r.is_buy === 0) bucket.sells.push(r);
-    else bucket.buys.push(r);
-  }
-
-  const bandPct = getBandPct(params.band);
-  const salesTax = Math.max(0, Math.min(50, params.fees.salesTaxPct)) / 100;
-  const brokerFee = Math.max(0, Math.min(50, params.fees.brokerFeePct)) / 100;
-  const regionName = getRegionNameMap().get(params.regionId) ?? `Region #${params.regionId}`;
-  const minDailyIsk = params.minDailyIsk ?? 0;
-  const minNetMarginPct = params.minNetMarginPct ?? -100;
-  const maxTurnoverDays = params.maxTurnoverDays ?? null;
-  const minDailyVolume = params.minDailyVolume ?? 0;
-
-  const rawResults: Array<Omit<LiquidityScanResult, 'itemName' | 'groupName'>> = [];
-
-  for (const [typeId, book] of byType.entries()) {
-    const hist = histMap.get(typeId);
-    if (!hist || hist.dailyVolume <= 0) continue;
-    if (hist.dailyVolume < minDailyVolume) continue;
-    if (hist.dailyIskVolume < minDailyIsk) continue;
-
-    let sellMin: number | null = null;
-    for (const s of book.sells) {
-      if (sellMin == null || s.price < sellMin) sellMin = s.price;
-    }
-    let buyMax: number | null = null;
-    for (const b of book.buys) {
-      if (buyMax == null || b.price > buyMax) buyMax = b.price;
-    }
-
-    let bandSellVolume = 0;
-    let bandSellOrders = 0;
-    const sellCap = bandPct != null && sellMin != null ? sellMin * (1 + bandPct) : null;
-    for (const s of book.sells) {
-      if (sellCap == null || s.price <= sellCap) {
-        bandSellVolume += s.volume_remain;
-        bandSellOrders += 1;
-      }
-    }
-
-    let bandBuyVolume = 0;
-    let bandBuyOrders = 0;
-    const buyFloor = bandPct != null && buyMax != null ? buyMax * (1 - bandPct) : null;
-    for (const b of book.buys) {
-      if (buyFloor == null || b.price >= buyFloor) {
-        bandBuyVolume += b.volume_remain;
-        bandBuyOrders += 1;
-      }
-    }
-
-    const sellLiquidity = bandSellVolume > 0 ? hist.dailyVolume / bandSellVolume : null;
-    const buyLiquidity = bandBuyVolume > 0 ? hist.dailyVolume / bandBuyVolume : null;
-    const sellTurnoverDays = bandSellVolume > 0 ? bandSellVolume / hist.dailyVolume : 0;
-    const buyTurnoverDays = bandBuyVolume > 0 ? bandBuyVolume / hist.dailyVolume : 0;
-
-    if (maxTurnoverDays != null && sellTurnoverDays > maxTurnoverDays) continue;
-
-    let grossSpreadPct: number | null = null;
-    let netProfitPerUnit: number | null = null;
-    let netMarginPct: number | null = null;
-    if (sellMin != null && buyMax != null && buyMax > 0) {
-      grossSpreadPct = ((sellMin - buyMax) / buyMax) * 100;
-      const buyCost = buyMax * (1 + brokerFee);
-      const sellRev = sellMin * (1 - salesTax - brokerFee);
-      netProfitPerUnit = sellRev - buyCost;
-      netMarginPct = buyCost > 0 ? (netProfitPerUnit / buyCost) * 100 : null;
-    }
-
-    if (netMarginPct != null && netMarginPct < minNetMarginPct) continue;
-    if (netMarginPct == null && minNetMarginPct > 0) continue;
-
-    rawResults.push({
-      typeId,
-      regionId: params.regionId,
-      regionName,
-      sellMin,
-      buyMax,
-      grossSpreadPct,
-      netMarginPct,
-      netProfitPerUnit,
-      dailyVolume: hist.dailyVolume,
-      dailyIskVolume: hist.dailyIskVolume,
-      avgPrice: hist.avgPrice,
-      activeDays: hist.activeDays,
-      bandSellVolume,
-      bandBuyVolume,
-      bandSellOrders,
-      bandBuyOrders,
-      sellLiquidity,
-      buyLiquidity,
-      sellTurnoverDays,
-      buyTurnoverDays,
-      source,
-      scannedAt,
-    });
-  }
-
-  rawResults.sort((a, b) => b.dailyIskVolume - a.dailyIskVolume);
-  const sliced = rawResults.slice(0, Math.min(params.limit ?? 150, 300));
-  const itemMeta = getItemMetaMap(sliced.map((r) => r.typeId));
-
-  return {
-    results: sliced.map((r) => ({
-      ...r,
-      itemName: itemMeta.get(r.typeId)?.name ?? `Type #${r.typeId}`,
-      groupName: itemMeta.get(r.typeId)?.groupName,
-    })),
-    meta: {
-      source,
-      scannedAt,
-      itemsWithOrders: byType.size,
-      itemsWithHistory: histMap.size,
-    },
-  };
-}
-
-export function runShortageScanQuery(params: {
-  regionId: number;
-  refRegionId?: number | null;
-  groupId?: number | null;
-  days: ScannerDays;
-  band: ScannerBandKey;
-  fees: ScannerFeeConfig;
-  excludeFlags: ExcludeFlags;
-  maxTurnoverDays: number;
-  includeStockouts: boolean;
-  minDailyVolume: number;
-  minDailyIsk?: number;
-  minPricePremiumPct?: number;
-  limit?: number;
-}): {
-  results: ShortageScanResult[];
-  meta: {
-    source: 'bulk' | 'snapshot';
-    scannedAt: string | null;
-    itemsWithHistory: number;
-    hasRefScan: boolean;
-  };
-} {
-  const groupSet = getGroupTypeIdSet(params.groupId);
-  const { rows, source, scannedAt } = loadRegionOrdersForScanner(params.regionId, params.excludeFlags, groupSet);
-  const histMap = loadRollingHistoryStats(params.regionId, params.days, groupSet);
-
-  const byType = new Map<number, { sells: RawRegionOrderRow[]; buys: RawRegionOrderRow[] }>();
-  for (const r of rows) {
-    let bucket = byType.get(r.type_id);
-    if (!bucket) {
-      bucket = { sells: [], buys: [] };
-      byType.set(r.type_id, bucket);
-    }
-    if (r.is_buy === 0) bucket.sells.push(r);
-    else bucket.buys.push(r);
-  }
-
-  // Optional reference hub (e.g. Jita) minimum sell prices for import margin calculation
-  const refSellMap = new Map<number, number>();
-  let hasRefScan = false;
-  if (params.refRegionId && params.refRegionId !== params.regionId) {
-    const refData = loadRegionOrdersForScanner(params.refRegionId, params.excludeFlags, groupSet);
-    hasRefScan = refData.rows.length > 0;
-    for (const r of refData.rows) {
-      if (r.is_buy !== 0) continue;
-      const cur = refSellMap.get(r.type_id);
-      if (cur == null || r.price < cur) refSellMap.set(r.type_id, r.price);
-    }
-  }
-
-  const bandPct = getBandPct(params.band);
-  const salesTax = Math.max(0, Math.min(50, params.fees.salesTaxPct)) / 100;
-  const brokerFee = Math.max(0, Math.min(50, params.fees.brokerFeePct)) / 100;
-  const regionMap = getRegionNameMap();
-  const regionName = regionMap.get(params.regionId) ?? `Region #${params.regionId}`;
-  const refRegionName = params.refRegionId ? (regionMap.get(params.refRegionId) ?? `Region #${params.refRegionId}`) : null;
-  const minDailyIsk = params.minDailyIsk ?? 0;
-  const minPricePremiumPct = params.minPricePremiumPct ?? 0;
-
-  const rawResults: Array<Omit<ShortageScanResult, 'itemName' | 'groupName'>> = [];
-
-  // Iterate over all items with history in this region so we catch 0-sell-order stockouts too!
-  for (const [typeId, hist] of histMap.entries()) {
-    if (hist.dailyVolume < params.minDailyVolume) continue;
-    if (hist.dailyIskVolume < minDailyIsk) continue;
-
-    const book = byType.get(typeId);
-    const sells = book?.sells ?? [];
-    const buys = book?.buys ?? [];
-
-    let sellMin: number | null = null;
-    let totalSellVolume = 0;
-    for (const s of sells) {
-      totalSellVolume += s.volume_remain;
-      if (sellMin == null || s.price < sellMin) sellMin = s.price;
-    }
-
-    let buyMax: number | null = null;
-    for (const b of buys) {
-      if (buyMax == null || b.price > buyMax) buyMax = b.price;
-    }
-
-    let bandSellVolume = 0;
-    const sellCap = bandPct != null && sellMin != null ? sellMin * (1 + bandPct) : null;
-    for (const s of sells) {
-      if (sellCap == null || s.price <= sellCap) {
-        bandSellVolume += s.volume_remain;
-      }
-    }
-
-    const stockout = sells.length === 0 || totalSellVolume === 0;
-    const sellTurnoverDays = hist.dailyVolume > 0 ? bandSellVolume / hist.dailyVolume : null;
-    const pricePremiumPct =
-      sellMin != null && hist.medianPrice != null && hist.medianPrice > 0
-        ? ((sellMin - hist.medianPrice) / hist.medianPrice) * 100
-        : null;
-
-    let shortageReason: ShortageScanResult['shortageReason'] | null = null;
-    if (stockout && params.includeStockouts) {
-      shortageReason = 'stockout';
-    } else if (!stockout && sellTurnoverDays != null && sellTurnoverDays <= params.maxTurnoverDays) {
-      shortageReason = 'low_supply';
-    } else if (!stockout && pricePremiumPct != null && pricePremiumPct >= Math.max(15, minPricePremiumPct)) {
-      shortageReason = 'price_spike';
-    }
-
-    if (!shortageReason) continue;
-    if (minPricePremiumPct > 0 && !stockout && (pricePremiumPct == null || pricePremiumPct < minPricePremiumPct)) {
-      continue;
-    }
-
-    const refSellMin = refSellMap.get(typeId) ?? null;
-    const targetSellBasis = sellMin ?? hist.medianPrice ?? hist.avgPrice;
-    let importNetProfitPerUnit: number | null = null;
-    let importNetMarginPct: number | null = null;
-    if (refSellMin != null && refSellMin > 0 && targetSellBasis > 0) {
-      importNetProfitPerUnit = targetSellBasis * (1 - salesTax - brokerFee) - refSellMin;
-      importNetMarginPct = (importNetProfitPerUnit / refSellMin) * 100;
-    }
-
-    rawResults.push({
-      typeId,
-      regionId: params.regionId,
-      regionName,
-      sellMin,
-      buyMax,
-      medianPrice: hist.medianPrice,
-      pricePremiumPct,
-      dailyVolume: hist.dailyVolume,
-      dailyIskVolume: hist.dailyIskVolume,
-      bandSellVolume,
-      totalSellVolume,
-      sellOrderCount: sells.length,
-      sellTurnoverDays,
-      stockout,
-      refRegionId: params.refRegionId ?? null,
-      refRegionName,
-      refSellMin,
-      importNetMarginPct,
-      importNetProfitPerUnit,
-      shortageReason,
-      source,
-    });
-  }
-
-  // Sort: stockouts & lowest turnover days with highest daily ISK volume first
-  rawResults.sort((a, b) => {
-    if (a.stockout !== b.stockout) return a.stockout ? -1 : 1;
-    return b.dailyIskVolume - a.dailyIskVolume;
-  });
-
-  const sliced = rawResults.slice(0, Math.min(params.limit ?? 150, 300));
-  const itemMeta = getItemMetaMap(sliced.map((r) => r.typeId));
-
-  return {
-    results: sliced.map((r) => ({
-      ...r,
-      itemName: itemMeta.get(r.typeId)?.name ?? `Type #${r.typeId}`,
-      groupName: itemMeta.get(r.typeId)?.groupName,
-    })),
-    meta: {
-      source,
-      scannedAt,
-      itemsWithHistory: histMap.size,
-      hasRefScan,
-    },
-  };
-}
-
-export function runArbitrageScanQuery(params: {
-  mode: 'instant' | 'listing';
-  scope: 'all_scanned' | 'region_pair' | 'intra_region';
-  buyRegionId?: number | null;
-  sellRegionId?: number | null;
-  groupId?: number | null;
-  fees: ScannerFeeConfig;
-  excludeFlags: ExcludeFlags;
-  routeFlag: RouteFlag;
-  maxJumps?: number | null;
-  minNetProfitIsk?: number;
-  minNetMarginPct?: number;
-  limit?: number;
-}): {
-  results: ArbitrageScanResult[];
-  uncachedRoutePairs: Array<{ origin: number; dest: number }>;
-  uncachedStationIds: number[];
-  uncachedTypeIds: number[];
-  scannedRegionIds: number[];
-} {
-  const db = getDb();
-  const groupSet = getGroupTypeIdSet(params.groupId);
-  const salesTax = Math.max(0, Math.min(50, params.fees.salesTaxPct)) / 100;
-  const brokerFee = Math.max(0, Math.min(50, params.fees.brokerFeePct)) / 100;
-  const minNetProfitIsk = params.minNetProfitIsk ?? 100_000;
-  const minNetMarginPct = params.minNetMarginPct ?? 3;
-  const revenueFactor = params.mode === 'instant' ? 1 - salesTax : 1 - salesTax - brokerFee;
-  if (revenueFactor <= 0) {
-    return {
-      results: [],
-      uncachedRoutePairs: [],
-      uncachedStationIds: [],
-      uncachedTypeIds: [],
-      scannedRegionIds: [],
-    };
-  }
-
-  // Determine which regions to include
-  const scannedRows = db
-    .prepare(`SELECT region_id FROM scanner_region_scans ORDER BY scanned_at DESC`)
-    .all() as Array<{ region_id: number }>;
-  const bulkRegionIds = scannedRows.map((r) => r.region_id);
-
-  let buyRegionIds: number[] = [];
-  let sellRegionIds: number[] = [];
-
-  if (params.scope === 'intra_region') {
-    const rid = params.buyRegionId ?? bulkRegionIds[0] ?? 10000002;
-    buyRegionIds = [rid];
-    sellRegionIds = [rid];
-  } else if (params.scope === 'region_pair') {
-    const bid = params.buyRegionId ?? 10000002;
-    const sid = params.sellRegionId ?? 10000043;
-    buyRegionIds = [bid];
-    sellRegionIds = [sid];
-  } else {
-    // all_scanned: use all regions with bulk scans (or fallback to snapshot regions)
-    if (bulkRegionIds.length > 0) {
-      buyRegionIds = bulkRegionIds;
-      sellRegionIds = bulkRegionIds;
-    } else {
-      const snapRegions = db
-        .prepare(`SELECT DISTINCT region_id FROM order_snapshots`)
-        .all() as Array<{ region_id: number }>;
-      const ids = snapRegions.map((r) => r.region_id);
-      buyRegionIds = ids;
-      sellRegionIds = ids;
-    }
-  }
-
-  const allNeededRegions = Array.from(new Set([...buyRegionIds, ...sellRegionIds]));
-  if (allNeededRegions.length === 0) {
-    return {
-      results: [],
-      uncachedRoutePairs: [],
-      uncachedStationIds: [],
-      uncachedTypeIds: [],
-      scannedRegionIds: [],
-    };
-  }
-
-  // Load orders per needed region
-  const regionOrdersMap = new Map<number, RawRegionOrderRow[]>();
-  for (const rid of allNeededRegions) {
-    const loaded = loadRegionOrdersForScanner(rid, params.excludeFlags, groupSet);
-    regionOrdersMap.set(rid, loaded.rows);
-  }
-
-  // Index orders by type_id -> station key (regionId:locationId)
-  interface StationOrders {
-    regionId: number;
-    locationId: number;
-    systemId: number;
-    securityStatus: number | null;
-    isPlayerStructure: boolean;
-    sells: Array<{ price: number; vol: number }>;
-    buys: Array<{ price: number; vol: number }>;
-    bestSell: number | null;
-    bestBuy: number | null;
-  }
-
-  const byType = new Map<number, Map<string, StationOrders>>();
-  const buyRegionSet = new Set(buyRegionIds);
-  const sellRegionSet = new Set(sellRegionIds);
-
-  for (const [rid, orders] of regionOrdersMap.entries()) {
-    const isBuySideRegion = buyRegionSet.has(rid);
-    const isSellSideRegion = sellRegionSet.has(rid);
-    for (const o of orders) {
-      // Skip orders that cannot participate in either side
-      if (params.mode === 'instant') {
-        if (o.is_buy === 0 && !isBuySideRegion) continue;
-        if (o.is_buy === 1 && !isSellSideRegion) continue;
-      } else {
-        if (o.is_buy === 1) continue; // listing mode only compares Sell A -> Sell B
-      }
-
-      let stMap = byType.get(o.type_id);
-      if (!stMap) {
-        stMap = new Map();
-        byType.set(o.type_id, stMap);
-      }
-      const key = `${rid}:${o.location_id}`;
-      let st = stMap.get(key);
-      if (!st) {
-        st = {
-          regionId: rid,
-          locationId: o.location_id,
-          systemId: o.system_id,
-          securityStatus: o.security_status,
-          isPlayerStructure: o.is_player_structure === 1,
-          sells: [],
-          buys: [],
-          bestSell: null,
-          bestBuy: null,
-        };
-        stMap.set(key, st);
-      }
-      if (o.is_buy === 0) {
-        st.sells.push({ price: o.price, vol: o.volume_remain });
-        if (st.bestSell == null || o.price < st.bestSell) st.bestSell = o.price;
-      } else {
-        st.buys.push({ price: o.price, vol: o.volume_remain });
-        if (st.bestBuy == null || o.price > st.bestBuy) st.bestBuy = o.price;
-      }
-    }
-  }
-
-  const minRatio = 1 + minNetMarginPct / 100;
-  interface RawArb {
-    typeId: number;
-    origin: StationOrders;
-    dest: StationOrders;
-    buyPrice: number;
-    sellPrice: number;
-    buyAvailableQty: number;
-    sellDemandQty: number;
-    tradableQty: number;
-    grossMarginPct: number;
-    netMarginPct: number;
-    netProfitPerUnit: number;
-    totalNetProfit: number;
-    totalCapital: number;
-  }
-
-  const candidates: RawArb[] = [];
-
-  for (const [typeId, stMap] of byType.entries()) {
-    const stations = Array.from(stMap.values());
-    if (stations.length < 2 && params.mode === 'listing') continue;
-
-    // Origin stations (where we buy from sell orders)
-    const origins = stations.filter((s) => buyRegionSet.has(s.regionId) && s.bestSell != null);
-    if (origins.length === 0) continue;
-
-    // Destination stations
-    const dests =
-      params.mode === 'instant'
-        ? stations.filter((s) => sellRegionSet.has(s.regionId) && s.bestBuy != null)
-        : stations.filter((s) => sellRegionSet.has(s.regionId) && s.bestSell != null);
-    if (dests.length === 0) continue;
-
-    // Quick bound check: max possible dest price vs min origin price
-    let minOriginSell = Infinity;
-    for (const o of origins) {
-      if (o.bestSell! < minOriginSell) minOriginSell = o.bestSell!;
-    }
-    let maxDestPrice = 0;
-    for (const d of dests) {
-      const p = params.mode === 'instant' ? d.bestBuy! : d.bestSell!;
-      if (p > maxDestPrice) maxDestPrice = p;
-    }
-    if (maxDestPrice * revenueFactor < minOriginSell * minRatio) continue;
-
-    // Evaluate top cheapest origins (up to 4) x top highest destinations (up to 4) per item to stay fast & clean
-    const topOrigins = origins.sort((a, b) => a.bestSell! - b.bestSell!).slice(0, 4);
-    const topDests = dests
-      .sort((a, b) =>
-        params.mode === 'instant' ? b.bestBuy! - a.bestBuy! : b.bestSell! - a.bestSell!,
-      )
-      .slice(0, 4);
-
-    for (const origin of topOrigins) {
-      for (const dest of topDests) {
-        if (origin.locationId === dest.locationId && origin.regionId === dest.regionId) {
-          if (params.mode === 'listing') continue;
-          // In instant mode, same station Sell < Buy is a valid 0-jump instant flip!
-        }
-        if (params.scope === 'intra_region' && origin.locationId === dest.locationId) {
-          if (params.mode === 'listing') continue;
-        }
-
-        const topBuyPrice = origin.bestSell!;
-        const topSellPrice = params.mode === 'instant' ? dest.bestBuy! : dest.bestSell!;
-        if (topSellPrice * revenueFactor < topBuyPrice * minRatio) continue;
-
-        if (params.mode === 'instant') {
-          // Exact order-book matching between origin sells (asc) and dest buys (desc)
-          const oSells = [...origin.sells].sort((a, b) => a.price - b.price);
-          const dBuys = [...dest.buys].sort((a, b) => b.price - a.price);
-          let si = 0;
-          let bi = 0;
-          let sRem = oSells[0]?.vol ?? 0;
-          let bRem = dBuys[0]?.vol ?? 0;
-          let matchedQty = 0;
-          let totalBuyCost = 0;
-          let totalNetRev = 0;
-
-          while (si < oSells.length && bi < dBuys.length) {
-            const sp = oSells[si].price;
-            const bp = dBuys[bi].price;
-            const unitNetRev = bp * revenueFactor;
-            if (unitNetRev <= sp) break;
-            const take = Math.min(sRem, bRem);
-            if (take > 0) {
-              matchedQty += take;
-              totalBuyCost += take * sp;
-              totalNetRev += take * unitNetRev;
-              sRem -= take;
-              bRem -= take;
-            }
-            if (sRem <= 0) {
-              si++;
-              sRem = oSells[si]?.vol ?? 0;
-            }
-            if (bRem <= 0) {
-              bi++;
-              bRem = dBuys[bi]?.vol ?? 0;
-            }
-          }
-
-          if (matchedQty <= 0 || totalBuyCost <= 0) continue;
-          const totalNetProfit = totalNetRev - totalBuyCost;
-          const netMarginPct = (totalNetProfit / totalBuyCost) * 100;
-          if (totalNetProfit < minNetProfitIsk || netMarginPct < minNetMarginPct) continue;
-
-          const avgBuy = totalBuyCost / matchedQty;
-          const avgGrossSell = totalNetRev / revenueFactor / matchedQty;
-          const grossMarginPct = ((avgGrossSell - avgBuy) / avgBuy) * 100;
-          const buyAvailableQty = oSells
-            .filter((x) => x.price <= topBuyPrice * 1.05)
-            .reduce((acc, x) => acc + x.vol, 0);
-          const sellDemandQty = dBuys
-            .filter((x) => x.price >= topSellPrice * 0.95)
-            .reduce((acc, x) => acc + x.vol, 0);
-
-          candidates.push({
-            typeId,
-            origin,
-            dest,
-            buyPrice: avgBuy,
-            sellPrice: avgGrossSell,
-            buyAvailableQty,
-            sellDemandQty,
-            tradableQty: matchedQty,
-            grossMarginPct,
-            netMarginPct,
-            netProfitPerUnit: totalNetProfit / matchedQty,
-            totalNetProfit,
-            totalCapital: totalBuyCost,
-          });
-        } else {
-          // Listing mode: Buy from origin sells (within 2% of origin min or below profitable threshold) -> list at destSellMin
-          const targetSell = dest.bestSell!;
-          const unitNetRev = targetSell * revenueFactor;
-          const oSells = [...origin.sells].sort((a, b) => a.price - b.price);
-          const buyCap = Math.min(topBuyPrice * 1.02, unitNetRev / minRatio);
-          let availQty = 0;
-          let totalBuyCost = 0;
-          for (const s of oSells) {
-            if (s.price > buyCap) break;
-            availQty += s.vol;
-            totalBuyCost += s.vol * s.price;
-          }
-          if (availQty <= 0 || totalBuyCost <= 0) continue;
-          const avgBuy = totalBuyCost / availQty;
-          const netProfitPerUnit = unitNetRev - avgBuy;
-          const netMarginPct = (netProfitPerUnit / avgBuy) * 100;
-          const totalNetProfit = netProfitPerUnit * availQty;
-          if (totalNetProfit < minNetProfitIsk || netMarginPct < minNetMarginPct) continue;
-
-          const destSellVol = dest.sells
-            .filter((x) => x.price <= targetSell * 1.05)
-            .reduce((acc, x) => acc + x.vol, 0);
-
-          candidates.push({
-            typeId,
-            origin,
-            dest,
-            buyPrice: avgBuy,
-            sellPrice: targetSell,
-            buyAvailableQty: availQty,
-            sellDemandQty: destSellVol,
-            tradableQty: availQty,
-            grossMarginPct: ((targetSell - avgBuy) / avgBuy) * 100,
-            netMarginPct,
-            netProfitPerUnit,
-            totalNetProfit,
-            totalCapital: totalBuyCost,
-          });
-        }
-      }
-    }
-  }
-
-  // Sort by highest totalNetProfit descending
-  candidates.sort((a, b) => b.totalNetProfit - a.totalNetProfit);
-
-  // Deduplicate so one item doesn't spam 16 nearly identical rows (keep top 2 routes per item)
-  const perItemCount = new Map<number, number>();
-  const deduped: RawArb[] = [];
-  for (const c of candidates) {
-    const cnt = perItemCount.get(c.typeId) ?? 0;
-    if (cnt >= 2) continue;
-    perItemCount.set(c.typeId, cnt + 1);
-    deduped.push(c);
-    if (deduped.length >= 400) break;
-  }
-
-  // Lookup cached jumps
-  const routePairs = deduped.map((c) => ({ origin: c.origin.systemId, dest: c.dest.systemId }));
-  const jumpsMap = getCachedRouteJumpsMap(routePairs, params.routeFlag);
-
-  const uncachedPairSet = new Set<string>();
-  const uncachedRoutePairs: Array<{ origin: number; dest: number }> = [];
-  for (const c of deduped) {
-    if (c.origin.systemId === c.dest.systemId) continue;
-    const key = `${c.origin.systemId}:${c.dest.systemId}`;
-    if (!jumpsMap.has(key) && !uncachedPairSet.has(key)) {
-      uncachedPairSet.add(key);
-      uncachedRoutePairs.push({ origin: c.origin.systemId, dest: c.dest.systemId });
-    }
-  }
-
-  // Apply maxJumps filter for known jumps (keep unknown jumps temporarily if resolving, or filter after resolution)
-  const filtered = deduped.filter((c) => {
-    if (params.maxJumps == null) return true;
-    const j = c.origin.systemId === c.dest.systemId ? 0 : (jumpsMap.get(`${c.origin.systemId}:${c.dest.systemId}`) ?? null);
-    if (j == null) return true; // caller may resolve & re-filter
-    return j <= params.maxJumps;
-  });
-
-  const limit = Math.min(params.limit ?? 150, 300);
-  const finalList = filtered.slice(0, limit);
-
-  // Lookup station names, item names, region names, and dest daily volume
-  const stationIds: number[] = [];
-  const typeIds: number[] = [];
-  for (const c of finalList) {
-    stationIds.push(c.origin.locationId, c.dest.locationId);
-    typeIds.push(c.typeId);
-  }
-  const stationMap = getCachedStationNames(stationIds);
-  const itemMeta = getItemMetaMap(typeIds);
-  const regionMap = getRegionNameMap();
-
-  const uncachedStationIds = Array.from(
-    new Set(
-      stationIds.filter((id) => id > 0 && id < 1_000_000_000_000 && !stationMap.has(id)),
-    ),
-  );
-  const uncachedTypeIds = Array.from(new Set(typeIds.filter((id) => !itemMeta.has(id))));
-
-  // Optional 7d daily volume at destination from cached price_history
-  const destHistCache = new Map<number, Map<number, { dailyVolume: number }>>();
-  for (const rid of Array.from(new Set(finalList.map((c) => c.dest.regionId)))) {
-    destHistCache.set(rid, loadRollingHistoryStats(rid, 7, new Set(typeIds)));
-  }
-
-  const results: ArbitrageScanResult[] = finalList.map((c) => {
-    const jumps =
-      c.origin.systemId === c.dest.systemId
-        ? 0
-        : (jumpsMap.get(`${c.origin.systemId}:${c.dest.systemId}`) ?? null);
-    const originStationName =
-      stationMap.get(c.origin.locationId) ??
-      (c.origin.isPlayerStructure
-        ? `Player Structure #${c.origin.locationId}`
-        : `Station #${c.origin.locationId}`);
-    const destStationName =
-      stationMap.get(c.dest.locationId) ??
-      (c.dest.isPlayerStructure
-        ? `Player Structure #${c.dest.locationId}`
-        : `Station #${c.dest.locationId}`);
-
-    const destDaily = destHistCache.get(c.dest.regionId)?.get(c.typeId)?.dailyVolume ?? null;
-
-    return {
-      id: `${c.typeId}:${c.origin.regionId}:${c.origin.locationId}->${c.dest.regionId}:${c.dest.locationId}`,
-      typeId: c.typeId,
-      itemName: itemMeta.get(c.typeId)?.name ?? `Type #${c.typeId}`,
-      groupName: itemMeta.get(c.typeId)?.groupName,
-      mode: params.mode,
-      buyRegionId: c.origin.regionId,
-      buyRegionName: regionMap.get(c.origin.regionId) ?? `Region #${c.origin.regionId}`,
-      buyLocationId: c.origin.locationId,
-      buyStationName: originStationName,
-      buySystemId: c.origin.systemId,
-      buySecurity: c.origin.securityStatus,
-      buyPrice: c.buyPrice,
-      buyAvailableQty: c.buyAvailableQty,
-      sellRegionId: c.dest.regionId,
-      sellRegionName: regionMap.get(c.dest.regionId) ?? `Region #${c.dest.regionId}`,
-      sellLocationId: c.dest.locationId,
-      sellStationName: destStationName,
-      sellSystemId: c.dest.systemId,
-      sellSecurity: c.dest.securityStatus,
-      sellPrice: c.sellPrice,
-      sellDemandQty: c.sellDemandQty,
-      tradableQty: c.tradableQty,
-      grossMarginPct: c.grossMarginPct,
-      netMarginPct: c.netMarginPct,
-      netProfitPerUnit: c.netProfitPerUnit,
-      totalNetProfit: c.totalNetProfit,
-      totalCapital: c.totalCapital,
-      jumps,
-      routeFlag: params.routeFlag,
-      sameRegion: c.origin.regionId === c.dest.regionId,
-      dailyVolumeDest: destDaily,
-    };
-  });
-
-  return {
-    results,
-    uncachedRoutePairs,
-    uncachedStationIds,
-    uncachedTypeIds,
-    scannedRegionIds: allNeededRegions,
-  };
-}
 

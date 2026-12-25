@@ -12,6 +12,8 @@ import { parseEveLootLog } from './parser.ts';
 
 type EventEmitter = (ev: ServerEvent) => void;
 
+const MAX_LOG_FILE_BYTES = 20 * 1024 * 1024; // 20 MB safety guard against huge stray text files
+
 let activeWatcher: fs.FSWatcher | null = null;
 let pollTimer: NodeJS.Timeout | null = null;
 let debounceTimer: NodeJS.Timeout | null = null;
@@ -147,7 +149,12 @@ export async function scanWatchFolder(targetSessionId?: string): Promise<{
       }
     }
 
-    const destDir = path.join(IMPORTED_LOGS_DIR, sessionId);
+    const resolvedImportedRoot = path.resolve(IMPORTED_LOGS_DIR);
+    const safeSessionDir = path.basename(sessionId).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const destDir = path.resolve(resolvedImportedRoot, safeSessionDir);
+    if (!destDir.startsWith(resolvedImportedRoot + path.sep)) {
+      throw new Error('Ungültiges Zielverzeichnis für archivierte Logs.');
+    }
     fs.mkdirSync(destDir, { recursive: true });
 
     for (const fileName of files) {
@@ -155,6 +162,10 @@ export async function scanWatchFolder(targetSessionId?: string): Promise<{
       try {
         const fstat = fs.statSync(srcPath);
         if (!fstat.isFile() || fstat.size === 0) continue;
+        if (fstat.size > MAX_LOG_FILE_BYTES) {
+          result.errors.push(`${fileName}: Datei überschreitet das Limit von 20 MB und wurde übersprungen.`);
+          continue;
+        }
 
         const raw = fs.readFileSync(srcPath, 'utf8');
         const entries = parseEveLootLog(raw);
@@ -202,7 +213,7 @@ export async function scanWatchFolder(targetSessionId?: string): Promise<{
   }
 }
 
-export function restartWatcher(): void {
+export function stopWatcher(): void {
   if (activeWatcher) {
     try {
       activeWatcher.close();
@@ -219,6 +230,10 @@ export function restartWatcher(): void {
     clearTimeout(debounceTimer);
     debounceTimer = null;
   }
+}
+
+export function restartWatcher(): void {
+  stopWatcher();
 
   const settings = getSettings();
   status.watchPath = settings.watchPath;

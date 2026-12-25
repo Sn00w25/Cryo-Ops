@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -40,6 +40,11 @@ import type {
   SyncEstimate,
   SyncJobStatus,
 } from '../../shared/types.ts';
+import {
+  calcMedian as calcMedianValue,
+  maxPositive,
+  minPositive,
+} from '../../shared/tradingMath.ts';
 import {
   formatDateTime,
   formatIsk,
@@ -108,13 +113,6 @@ function getSellPriceColorClass(
   if (diff < -1e-6) return 'text-[#86efac]';
   if (diff > 1e-6) return 'text-[#fda4af]';
   return 'text-[#fcd34d]';
-}
-
-function calcMedianValue(values: number[]): number | null {
-  const sorted = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
-  if (sorted.length === 0) return null;
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
 function calcWeightedBuyMedian(
@@ -322,7 +320,18 @@ export function MarketView({
     }
   }, []);
 
+  const itemsAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      itemsAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadItems = useCallback(async () => {
+    itemsAbortRef.current?.abort();
     const trimmed = search.trim();
     if (!trimmed && selectedGroupId == null) {
       if (!recentKey) {
@@ -330,48 +339,61 @@ export function MarketView({
         setLoadingItems(false);
         return;
       }
+      const controller = new AbortController();
+      itemsAbortRef.current = controller;
       setLoadingItems(true);
       try {
         const p = new URLSearchParams(excludeQueryString);
         p.set('typeIds', recentKey);
         p.set('limit', String(MAX_RECENT_ITEMS));
-        const res = await fetch(`/api/market/items?${p.toString()}`);
-        if (res.ok) {
+        const res = await fetch(`/api/market/items?${p.toString()}`, { signal: controller.signal });
+        if (res.ok && !controller.signal.aborted) {
           const data = await res.json();
           setItems(data.items ?? []);
         }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
       } finally {
-        setLoadingItems(false);
+        if (!controller.signal.aborted) setLoadingItems(false);
       }
       return;
     }
 
+    const controller = new AbortController();
+    itemsAbortRef.current = controller;
     setLoadingItems(true);
     try {
       const p = new URLSearchParams(excludeQueryString);
       if (trimmed) p.set('q', trimmed);
       if (selectedGroupId != null) p.set('groupId', String(selectedGroupId));
       p.set('limit', '200');
-      const res = await fetch(`/api/market/items?${p.toString()}`);
-      if (res.ok) {
+      const res = await fetch(`/api/market/items?${p.toString()}`, { signal: controller.signal });
+      if (res.ok && !controller.signal.aborted) {
         const data = await res.json();
         setItems(data.items ?? []);
       }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
     } finally {
-      setLoadingItems(false);
+      if (!controller.signal.aborted) setLoadingItems(false);
     }
   }, [excludeQueryString, search, selectedGroupId, recentKey]);
 
   const loadItemDetail = useCallback(
     async (typeId: number) => {
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
       try {
-        const res = await fetch(`/api/market/items/${typeId}?${excludeQueryString}`);
-        if (res.ok) {
+        const res = await fetch(`/api/market/items/${typeId}?${excludeQueryString}`, {
+          signal: controller.signal,
+        });
+        if (res.ok && !controller.signal.aborted) {
           const data = (await res.json()) as MarketItemDetail;
           setItemDetail(data);
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
       }
     },
     [excludeQueryString],
@@ -708,8 +730,9 @@ export function MarketView({
             .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
     if (values.length === 0) return { domain: ['auto', 'auto'] };
 
-    const rawMin = Math.min(...values);
-    const rawMax = Math.max(...values);
+    const rawMin = minPositive(values);
+    const rawMax = maxPositive(values);
+    if (rawMin == null || rawMax == null) return { domain: ['auto', 'auto'] };
     const rawSpan = rawMax - rawMin;
     const effectiveSpan = rawSpan > 0 ? rawSpan : Math.max(rawMin * 0.1, 1);
 
@@ -738,15 +761,7 @@ export function MarketView({
 
   const medianPrice = useMemo<number | null>(() => {
     if (range === 'live') return null;
-    const values = chartData
-      .map((d) => d.primary)
-      .filter((v) => Number.isFinite(v) && v > 0)
-      .sort((a, b) => a - b);
-    if (values.length === 0) return null;
-    const mid = Math.floor(values.length / 2);
-    return values.length % 2 === 0
-      ? (values[mid - 1] + values[mid]) / 2
-      : values[mid];
+    return calcMedianValue(chartData.map((d) => d.primary));
   }, [chartData, range]);
 
   const periodStats = useMemo(() => {

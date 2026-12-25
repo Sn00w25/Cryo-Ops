@@ -54,18 +54,26 @@ export function parseEveLootLog(content: string): ParsedLootEntry[] {
   let groupIdx = 4;
   let startRow = 0;
 
+  const HEADER_TIME_TOKENS = new Set(['time', 'zeit', 'date', 'datum', 'timestamp']);
+  const HEADER_CHAR_TOKENS = new Set(['character', 'charactername', 'pilot', 'member', 'spieler', 'charakter']);
+  const HEADER_ITEM_TOKENS = new Set(['itemtype', 'item', 'itemname', 'type', 'erz', 'gegenstand']);
+  const HEADER_QTY_TOKENS = new Set(['quantity', 'qty', 'amount', 'menge', 'anzahl']);
+  const HEADER_GROUP_TOKENS = new Set(['itemgroup', 'group', 'gruppe', 'itemgruppe']);
+
   const firstCols = splitRow(lines[0]).map(normalizeHeader);
-  const looksLikeHeader = firstCols.some(
-    (h) =>
-      h.includes('time') ||
-      h.includes('zeit') ||
-      h.includes('character') ||
-      h.includes('pilot') ||
-      h.includes('member') ||
-      h.includes('item') ||
-      h.includes('quantity') ||
-      h.includes('menge'),
-  );
+  let headerHits = 0;
+  for (const h of firstCols) {
+    if (
+      HEADER_TIME_TOKENS.has(h) ||
+      HEADER_CHAR_TOKENS.has(h) ||
+      HEADER_ITEM_TOKENS.has(h) ||
+      HEADER_QTY_TOKENS.has(h) ||
+      HEADER_GROUP_TOKENS.has(h)
+    ) {
+      headerHits++;
+    }
+  }
+  const looksLikeHeader = headerHits >= 2;
 
   if (looksLikeHeader) {
     startRow = 1;
@@ -75,14 +83,11 @@ export function parseEveLootLog(content: string): ParsedLootEntry[] {
     qtyIdx = -1;
     groupIdx = -1;
     firstCols.forEach((h, i) => {
-      if (timeIdx === -1 && (h.includes('time') || h.includes('zeit') || h === 'date')) timeIdx = i;
-      else if (charIdx === -1 && (h.includes('character') || h.includes('pilot') || h.includes('member') || h.includes('spieler')))
-        charIdx = i;
-      else if (itemIdx === -1 && (h === 'itemtype' || h === 'item' || h === 'itemname' || h === 'type' || h === 'erz'))
-        itemIdx = i;
-      else if (qtyIdx === -1 && (h.includes('quantity') || h.includes('qty') || h.includes('amount') || h.includes('menge')))
-        qtyIdx = i;
-      else if (groupIdx === -1 && (h.includes('group') || h.includes('gruppe'))) groupIdx = i;
+      if (timeIdx === -1 && HEADER_TIME_TOKENS.has(h)) timeIdx = i;
+      else if (charIdx === -1 && HEADER_CHAR_TOKENS.has(h)) charIdx = i;
+      else if (itemIdx === -1 && HEADER_ITEM_TOKENS.has(h)) itemIdx = i;
+      else if (qtyIdx === -1 && HEADER_QTY_TOKENS.has(h)) qtyIdx = i;
+      else if (groupIdx === -1 && HEADER_GROUP_TOKENS.has(h)) groupIdx = i;
     });
   }
 

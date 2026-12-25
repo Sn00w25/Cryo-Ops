@@ -10,7 +10,8 @@
     "build:portable": "node scripts/build-portable.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js portable-build",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

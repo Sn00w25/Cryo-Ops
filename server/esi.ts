@@ -39,77 +39,170 @@ const ESI_BASE = 'https://esi.evetech.net/latest';
 const USER_AGENT = 'EVE-Fleet-Loot-Dashboard/1.0 (local-desktop-tool)';
 const PLAYER_STRUCTURE_THRESHOLD = 1_000_000_000_000;
 const CONCURRENCY = 4;
+const ESI_FETCH_TIMEOUT_MS = 20_000;
 
 // Centralized ESI Request Ticket Budget (60s sliding window)
 // Strictly reserves >= 20 tickets/min exclusively for manual requests
 // (= guaranteed >= 10 manual single-item refreshes/min even with Orders + History = 2 req/item).
-const TICKET_WINDOW_MS = 60_000;
-const TOTAL_GENERAL_LIMIT_PER_MIN = 150;
-const MANUAL_RESERVED_PER_MIN = 20;
-const MANUAL_MIN_SINGLE_ITEM_OPS = 10;
-const SCANNER_CAP_PER_MIN = TOTAL_GENERAL_LIMIT_PER_MIN - MANUAL_RESERVED_PER_MIN; // 130/min
-const HISTORY_TOTAL_LIMIT_PER_MIN = 100;
-const MANUAL_HISTORY_RESERVED_PER_MIN = 12;
-const SCANNER_HISTORY_CAP_PER_MIN = HISTORY_TOTAL_LIMIT_PER_MIN - MANUAL_HISTORY_RESERVED_PER_MIN; // 88/min
-const SCANNER_ERROR_LIMIT_FLOOR = 25;
+export const TICKET_WINDOW_MS = 60_000;
+export const TOTAL_GENERAL_LIMIT_PER_MIN = 150;
+export const MANUAL_RESERVED_PER_MIN = 20;
+export const MANUAL_MIN_SINGLE_ITEM_OPS = 10;
+export const SCANNER_CAP_PER_MIN = TOTAL_GENERAL_LIMIT_PER_MIN - MANUAL_RESERVED_PER_MIN; // 130/min
+export const HISTORY_TOTAL_LIMIT_PER_MIN = 100;
+export const MANUAL_HISTORY_RESERVED_PER_MIN = 12;
+export const SCANNER_HISTORY_CAP_PER_MIN = HISTORY_TOTAL_LIMIT_PER_MIN - MANUAL_HISTORY_RESERVED_PER_MIN; // 88/min
+export const SCANNER_ERROR_LIMIT_FLOOR = 25;
 
-type EsiPriority = 'manual' | 'scanner';
-type EsiRequestKind = 'general' | 'history';
+export type EsiPriority = 'manual' | 'scanner';
+export type EsiRequestKind = 'general' | 'history';
 
-const manualTicketTimestamps: number[] = [];
-const scannerTicketTimestamps: number[] = [];
-const manualHistoryTimestamps: number[] = [];
-const scannerHistoryTimestamps: number[] = [];
+/**
+ * Sliding-window ESI request scheduler that strictly protects manual single-item
+ * operations (>= 20 tickets/min = >= 10 Orders+History refreshes/min) against
+ * background bulk or history scanner traffic.
+ */
+export class EsiTicketBudget {
+  private manualTicketTimestamps: number[] = [];
+  private scannerTicketTimestamps: number[] = [];
+  private manualHistoryTimestamps: number[] = [];
+  private scannerHistoryTimestamps: number[] = [];
 
-function pruneTicketWindow(now = Date.now()): void {
-  const cutoff = now - TICKET_WINDOW_MS;
-  while (manualTicketTimestamps.length > 0 && manualTicketTimestamps[0] <= cutoff) {
-    manualTicketTimestamps.shift();
+  public prune(now = Date.now()): void {
+    const cutoff = now - TICKET_WINDOW_MS;
+    while (this.manualTicketTimestamps.length > 0 && this.manualTicketTimestamps[0] <= cutoff) {
+      this.manualTicketTimestamps.shift();
+    }
+    while (this.scannerTicketTimestamps.length > 0 && this.scannerTicketTimestamps[0] <= cutoff) {
+      this.scannerTicketTimestamps.shift();
+    }
+    while (this.manualHistoryTimestamps.length > 0 && this.manualHistoryTimestamps[0] <= cutoff) {
+      this.manualHistoryTimestamps.shift();
+    }
+    while (this.scannerHistoryTimestamps.length > 0 && this.scannerHistoryTimestamps[0] <= cutoff) {
+      this.scannerHistoryTimestamps.shift();
+    }
   }
-  while (scannerTicketTimestamps.length > 0 && scannerTicketTimestamps[0] <= cutoff) {
-    scannerTicketTimestamps.shift();
+
+  public getStatus(
+    errRemain: number | null,
+    errReset: number | null,
+    now = Date.now(),
+  ): EsiBudgetStatus {
+    this.prune(now);
+    const manualUsed = this.manualTicketTimestamps.length;
+    const scannerUsed = this.scannerTicketTimestamps.length;
+    const totalUsed = manualUsed + scannerUsed;
+    const historyUsed = this.manualHistoryTimestamps.length + this.scannerHistoryTimestamps.length;
+    const scannerPausedByErrorLimit =
+      errRemain !== null && errRemain < SCANNER_ERROR_LIMIT_FLOOR;
+
+    const manualAvailableNow = Math.max(0, TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed);
+    const scannerByCap = Math.max(0, SCANNER_CAP_PER_MIN - scannerUsed);
+    const scannerByTotal = Math.max(
+      0,
+      TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed - Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed),
+    );
+    const scannerAvailableNow = scannerPausedByErrorLimit
+      ? 0
+      : Math.min(scannerByCap, scannerByTotal);
+
+    return {
+      windowSeconds: TICKET_WINDOW_MS / 1000,
+      totalLimitPerMin: TOTAL_GENERAL_LIMIT_PER_MIN,
+      manualReservedPerMin: MANUAL_RESERVED_PER_MIN,
+      manualMinSingleItemOps: MANUAL_MIN_SINGLE_ITEM_OPS,
+      scannerCapPerMin: SCANNER_CAP_PER_MIN,
+      manualUsedLastMin: manualUsed,
+      scannerUsedLastMin: scannerUsed,
+      manualAvailableNow,
+      scannerAvailableNow,
+      historyLimitPerMin: HISTORY_TOTAL_LIMIT_PER_MIN,
+      historyUsedLastMin: historyUsed,
+      errorLimitRemain: errRemain,
+      errorLimitReset: errReset,
+      scannerPausedByErrorLimit,
+    };
   }
-  while (manualHistoryTimestamps.length > 0 && manualHistoryTimestamps[0] <= cutoff) {
-    manualHistoryTimestamps.shift();
-  }
-  while (scannerHistoryTimestamps.length > 0 && scannerHistoryTimestamps[0] <= cutoff) {
-    scannerHistoryTimestamps.shift();
+
+  /**
+   * Attempts to reserve a ticket immediately without sleeping.
+   * Returns `{ granted: true }` on success or `{ granted: false, waitMs }` when throttled.
+   */
+  public tryAcquire(
+    priority: EsiPriority,
+    kind: EsiRequestKind,
+    errRemain: number | null,
+    errReset: number | null,
+    now = Date.now(),
+  ): { granted: true } | { granted: false; waitMs: number } {
+    this.prune(now);
+
+    if (priority === 'manual') {
+      const totalUsed = this.manualTicketTimestamps.length + this.scannerTicketTimestamps.length;
+      const historyUsed = this.manualHistoryTimestamps.length + this.scannerHistoryTimestamps.length;
+      const canGeneral = totalUsed < TOTAL_GENERAL_LIMIT_PER_MIN;
+      const canHistory = kind !== 'history' || historyUsed < HISTORY_TOTAL_LIMIT_PER_MIN;
+      if (canGeneral && canHistory) {
+        this.manualTicketTimestamps.push(now);
+        if (kind === 'history') this.manualHistoryTimestamps.push(now);
+        return { granted: true };
+      }
+      return { granted: false, waitMs: 350 };
+    }
+
+    // Scanner lane: strictly respects error-limit floor AND manual reservation
+    if (errRemain !== null && errRemain < SCANNER_ERROR_LIMIT_FLOOR) {
+      const waitSec = Math.min(Math.max(errReset ?? 5, 2), 30);
+      return { granted: false, waitMs: waitSec * 1000 };
+    }
+
+    const manualUsed = this.manualTicketTimestamps.length;
+    const scannerUsed = this.scannerTicketTimestamps.length;
+    const totalUsed = manualUsed + scannerUsed;
+    const remainingManualReserve = Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed);
+
+    const canGeneral =
+      scannerUsed < SCANNER_CAP_PER_MIN &&
+      totalUsed + remainingManualReserve < TOTAL_GENERAL_LIMIT_PER_MIN;
+
+    const historyManualUsed = this.manualHistoryTimestamps.length;
+    const historyScannerUsed = this.scannerHistoryTimestamps.length;
+    const historyTotalUsed = historyManualUsed + historyScannerUsed;
+    const remainingHistoryReserve = Math.max(
+      0,
+      MANUAL_HISTORY_RESERVED_PER_MIN - historyManualUsed,
+    );
+    const canHistory =
+      kind !== 'history' ||
+      (historyScannerUsed < SCANNER_HISTORY_CAP_PER_MIN &&
+        historyTotalUsed + remainingHistoryReserve < HISTORY_TOTAL_LIMIT_PER_MIN);
+
+    if (canGeneral && canHistory) {
+      this.scannerTicketTimestamps.push(now);
+      if (kind === 'history') this.scannerHistoryTimestamps.push(now);
+      return { granted: true };
+    }
+
+    const oldest =
+      kind === 'history' && !canHistory
+        ? this.scannerHistoryTimestamps[0] ?? now
+        : this.scannerTicketTimestamps[0] ?? now;
+    const waitMs = Math.max(250, Math.min(1500, oldest + TICKET_WINDOW_MS - now + 50));
+    return { granted: false, waitMs };
   }
 }
 
+const esiTicketBudget = new EsiTicketBudget();
+
+type EventEmitter = (ev: ServerEvent) => void;
+let emitEvent: EventEmitter = () => {};
+
+let errorLimitRemain: number | null = null;
+let errorLimitReset: number | null = null;
+
 export function getEsiBudgetStatus(): EsiBudgetStatus {
-  pruneTicketWindow();
-  const manualUsed = manualTicketTimestamps.length;
-  const scannerUsed = scannerTicketTimestamps.length;
-  const totalUsed = manualUsed + scannerUsed;
-  const historyUsed = manualHistoryTimestamps.length + scannerHistoryTimestamps.length;
-  const scannerPausedByErrorLimit =
-    errorLimitRemain !== null && errorLimitRemain < SCANNER_ERROR_LIMIT_FLOOR;
-
-  const manualAvailableNow = Math.max(0, TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed);
-  const scannerByCap = Math.max(0, SCANNER_CAP_PER_MIN - scannerUsed);
-  const scannerByTotal = Math.max(
-    0,
-    TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed - Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed),
-  );
-  const scannerAvailableNow = scannerPausedByErrorLimit ? 0 : Math.min(scannerByCap, scannerByTotal);
-
-  return {
-    windowSeconds: TICKET_WINDOW_MS / 1000,
-    totalLimitPerMin: TOTAL_GENERAL_LIMIT_PER_MIN,
-    manualReservedPerMin: MANUAL_RESERVED_PER_MIN,
-    manualMinSingleItemOps: MANUAL_MIN_SINGLE_ITEM_OPS,
-    scannerCapPerMin: SCANNER_CAP_PER_MIN,
-    manualUsedLastMin: manualUsed,
-    scannerUsedLastMin: scannerUsed,
-    manualAvailableNow,
-    scannerAvailableNow,
-    historyLimitPerMin: HISTORY_TOTAL_LIMIT_PER_MIN,
-    historyUsedLastMin: historyUsed,
-    errorLimitRemain,
-    errorLimitReset,
-    scannerPausedByErrorLimit,
-  };
+  return esiTicketBudget.getStatus(errorLimitRemain, errorLimitReset);
 }
 
 async function acquireEsiTicket(
@@ -119,70 +212,11 @@ async function acquireEsiTicket(
 ): Promise<void> {
   while (true) {
     if (signal?.aborted) throw new Error('Abgebrochen');
-    const now = Date.now();
-    pruneTicketWindow(now);
-
-    if (priority === 'manual') {
-      // Manual lane has reserved headroom; only wait if extreme manual burst hits total ceiling
-      const totalUsed = manualTicketTimestamps.length + scannerTicketTimestamps.length;
-      const historyUsed = manualHistoryTimestamps.length + scannerHistoryTimestamps.length;
-      const canGeneral = totalUsed < TOTAL_GENERAL_LIMIT_PER_MIN;
-      const canHistory = kind !== 'history' || historyUsed < HISTORY_TOTAL_LIMIT_PER_MIN;
-      if (canGeneral && canHistory) {
-        manualTicketTimestamps.push(now);
-        if (kind === 'history') manualHistoryTimestamps.push(now);
-        return;
-      }
-      await sleep(350, signal);
-      continue;
-    }
-
-    // Scanner lane: strictly respects error-limit floor AND manual reservation
-    if (errorLimitRemain !== null && errorLimitRemain < SCANNER_ERROR_LIMIT_FLOOR) {
-      const waitSec = Math.min(Math.max(errorLimitReset ?? 5, 2), 30);
-      await sleep(waitSec * 1000, signal);
-      continue;
-    }
-
-    const manualUsed = manualTicketTimestamps.length;
-    const scannerUsed = scannerTicketTimestamps.length;
-    const totalUsed = manualUsed + scannerUsed;
-    const remainingManualReserve = Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed);
-
-    const canGeneral =
-      scannerUsed < SCANNER_CAP_PER_MIN &&
-      totalUsed + remainingManualReserve < TOTAL_GENERAL_LIMIT_PER_MIN;
-
-    const historyManualUsed = manualHistoryTimestamps.length;
-    const historyScannerUsed = scannerHistoryTimestamps.length;
-    const historyTotalUsed = historyManualUsed + historyScannerUsed;
-    const remainingHistoryReserve = Math.max(0, MANUAL_HISTORY_RESERVED_PER_MIN - historyManualUsed);
-    const canHistory =
-      kind !== 'history' ||
-      (historyScannerUsed < SCANNER_HISTORY_CAP_PER_MIN &&
-        historyTotalUsed + remainingHistoryReserve < HISTORY_TOTAL_LIMIT_PER_MIN);
-
-    if (canGeneral && canHistory) {
-      scannerTicketTimestamps.push(now);
-      if (kind === 'history') scannerHistoryTimestamps.push(now);
-      return;
-    }
-
-    // Wait until oldest blocking ticket leaves the 60s window (capped at 1.5s per tick for responsive abort)
-    const oldest =
-      kind === 'history' && !canHistory
-        ? scannerHistoryTimestamps[0] ?? now
-        : scannerTicketTimestamps[0] ?? now;
-    const waitMs = Math.max(250, Math.min(1500, oldest + TICKET_WINDOW_MS - now + 50));
-    await sleep(waitMs, signal);
+    const attempt = esiTicketBudget.tryAcquire(priority, kind, errorLimitRemain, errorLimitReset);
+    if (attempt.granted) return;
+    await sleep(attempt.waitMs, signal);
   }
 }
-
-type EventEmitter = (ev: ServerEvent) => void;
-let emitEvent: EventEmitter = () => {};
-
-let errorLimitRemain: number | null = null;
-let errorLimitReset: number | null = null;
 
 let activeAbort: AbortController | null = null;
 let syncStatus: SyncJobStatus = {
@@ -242,6 +276,11 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function composeAbortSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
 async function esiFetch(
   pathWithQuery: string,
   options?: {
@@ -275,16 +314,23 @@ async function esiFetch(
       ...(options?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-    signal: options?.signal,
+    signal: composeAbortSignal(options?.signal, ESI_FETCH_TIMEOUT_MS),
   });
 
   const remain = res.headers.get('x-esi-error-limit-remain');
   const reset = res.headers.get('x-esi-error-limit-reset');
-  if (remain !== null) errorLimitRemain = Number(remain);
-  if (reset !== null) errorLimitReset = Number(reset);
+  if (remain !== null) {
+    const parsedRemain = Number(remain);
+    if (Number.isFinite(parsedRemain)) errorLimitRemain = parsedRemain;
+  }
+  if (reset !== null) {
+    const parsedReset = Number(reset);
+    if (Number.isFinite(parsedReset)) errorLimitReset = parsedReset;
+  }
 
   if (res.status === 420 || res.status === 429) {
-    const retrySec = Number(res.headers.get('retry-after') ?? reset ?? 15);
+    const parsedRetry = Number(res.headers.get('retry-after') ?? reset ?? 15);
+    const retrySec = Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : 15;
     throw new Error(`ESI Rate-Limit erreicht (HTTP ${res.status}). Bitte ${retrySec}s warten.`);
   }
 
@@ -296,7 +342,12 @@ async function esiFetch(
     throw new Error(`ESI HTTP ${res.status} bei ${pathWithQuery}`);
   }
 
-  const data = await res.json();
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`Ungültige JSON-Antwort von ESI bei ${pathWithQuery}`);
+  }
   return { status: res.status, data, headers: res.headers };
 }
 
@@ -1281,23 +1332,41 @@ export async function runRegionBulkOrderScan(
           const worker = async () => {
             while (pIdx < pagesToFetch.length && !abort.signal.aborted) {
               const page = pagesToFetch[pIdx++];
-              try {
-                const res = await esiFetch(`/markets/${rid}/orders/?order_type=all&page=${page}`, {
-                  signal: abort.signal,
-                  priority: 'scanner',
-                });
-                if (Array.isArray(res.data)) {
-                  allOrders.push(...(res.data as RawEsiOrder[]));
+              let lastPageErr: unknown = null;
+              let pageSucceeded = false;
+
+              for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                  const res = await esiFetch(`/markets/${rid}/orders/?order_type=all&page=${page}`, {
+                    signal: abort.signal,
+                    priority: 'scanner',
+                  });
+                  if (Array.isArray(res.data)) {
+                    allOrders.push(...(res.data as RawEsiOrder[]));
+                  }
+                  pageSucceeded = true;
+                  break;
+                } catch (err: unknown) {
+                  lastPageErr = err;
+                  if (abort.signal.aborted) break;
+                  const msg = err instanceof Error ? err.message : String(err);
+                  // Never retry rate-limit responses; retry transient network/5xx errors once
+                  if (msg.includes('Rate-Limit') || attempt === 1) break;
+                  await sleep(800, abort.signal);
                 }
+              }
+
+              if (abort.signal.aborted) break;
+              if (pageSucceeded) {
                 scannerJob.completed++;
                 if (scannerJob.completed % 5 === 0 || scannerJob.completed === totalPages) {
                   scannerJob.currentDetail = `${rName}: Seite ${scannerJob.completed}/${totalPages} (${allOrders.length.toLocaleString('de-DE')} Orders)`;
                   emitScannerProgress();
                 }
-              } catch (err: unknown) {
-                if (abort.signal.aborted) break;
+              } else {
                 scannerJob.failed++;
-                scannerJob.lastError = err instanceof Error ? err.message : String(err);
+                scannerJob.lastError =
+                  lastPageErr instanceof Error ? lastPageErr.message : String(lastPageErr);
                 if (scannerJob.lastError.includes('Rate-Limit')) break;
               }
             }

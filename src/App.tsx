@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppSettings,
   ExcludeFlags,
@@ -19,6 +19,7 @@ import { ScannerView } from './components/ScannerView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
 import { CryoCheckbox } from './components/ModernControls.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 
 interface ToastItem {
   id: number;
@@ -167,11 +168,16 @@ export default function App() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
   useEffect(() => {
     void fetchSessionDetail(activeSessionId);
   }, [activeSessionId, fetchSessionDetail]);
 
-  // Live SSE updates from watcher & ESI sync queue
+  // Live SSE updates from watcher & ESI sync queue (stays persistently open across session switches)
   useEffect(() => {
     const es = new EventSource('/api/events');
     es.onmessage = (ev) => {
@@ -185,7 +191,7 @@ export default function App() {
           setScannerJob(data.status);
         } else if (data.type === 'sessions_changed') {
           void fetchSessions();
-          if (activeSessionId) void fetchSessionDetail(activeSessionId);
+          if (activeSessionIdRef.current) void fetchSessionDetail(activeSessionIdRef.current);
         } else if (data.type === 'toast') {
           notify(data.level, data.message);
         }
@@ -196,7 +202,7 @@ export default function App() {
     return () => {
       es.close();
     };
-  }, [activeSessionId, fetchSessions, fetchSessionDetail, notify]);
+  }, [fetchSessions, fetchSessionDetail, notify]);
 
   const handleSelectSession = async (id: string) => {
     setActiveSessionId(id);
@@ -453,62 +459,64 @@ export default function App() {
         )}
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {activeTab === 'fleet' ? (
-            <FleetView
-              detail={sessionDetail}
-              regions={regions}
-              syncRunning={syncStatus.running}
-              onUpdateSession={(id, patch) => void handleUpdateSession(id, patch)}
-              onRequestDelete={(s) => {
-                setDeleteFilesToo(true);
-                setDeleteTarget(s);
-              }}
-              onResolveAndFetchPrices={(s) => void handleResolveAndFetchPrices(s)}
-              onUploadFile={(sid, fn, content) => void handleUploadFile(sid, fn, content)}
-            />
-          ) : activeTab === 'market' ? (
-            <MarketView
-              regions={regions}
-              defaultRegionId={settings?.defaultRegionId ?? 10000002}
-              excludeFlags={
-                settings?.excludeFlags ?? {
-                  nullsec: false,
-                  lowsec: false,
-                  highsec: false,
-                  npcStations: false,
-                  playerStations: false,
+          <ErrorBoundary>
+            {activeTab === 'fleet' ? (
+              <FleetView
+                detail={sessionDetail}
+                regions={regions}
+                syncRunning={syncStatus.running}
+                onUpdateSession={(id, patch) => void handleUpdateSession(id, patch)}
+                onRequestDelete={(s) => {
+                  setDeleteFilesToo(true);
+                  setDeleteTarget(s);
+                }}
+                onResolveAndFetchPrices={(s) => void handleResolveAndFetchPrices(s)}
+                onUploadFile={(sid, fn, content) => void handleUploadFile(sid, fn, content)}
+              />
+            ) : activeTab === 'market' ? (
+              <MarketView
+                regions={regions}
+                defaultRegionId={settings?.defaultRegionId ?? 10000002}
+                excludeFlags={
+                  settings?.excludeFlags ?? {
+                    nullsec: false,
+                    lowsec: false,
+                    highsec: false,
+                    npcStations: false,
+                    playerStations: false,
+                  }
                 }
-              }
-              syncStatus={syncStatus}
-              advancedMode={marketAdvancedMode}
-              onSetAdvancedMode={setMarketAdvancedMode}
-              onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
-              onNotify={notify}
-              onRegionsUpdated={setRegions}
-              externalSelection={marketExternalSelection}
-            />
-          ) : (
-            <ScannerView
-              regions={regions}
-              defaultRegionId={settings?.defaultRegionId ?? 10000002}
-              excludeFlags={
-                settings?.excludeFlags ?? {
-                  nullsec: false,
-                  lowsec: false,
-                  highsec: false,
-                  npcStations: false,
-                  playerStations: false,
+                syncStatus={syncStatus}
+                advancedMode={marketAdvancedMode}
+                onSetAdvancedMode={setMarketAdvancedMode}
+                onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
+                onNotify={notify}
+                onRegionsUpdated={setRegions}
+                externalSelection={marketExternalSelection}
+              />
+            ) : (
+              <ScannerView
+                regions={regions}
+                defaultRegionId={settings?.defaultRegionId ?? 10000002}
+                excludeFlags={
+                  settings?.excludeFlags ?? {
+                    nullsec: false,
+                    lowsec: false,
+                    highsec: false,
+                    npcStations: false,
+                    playerStations: false,
+                  }
                 }
-              }
-              scannerJob={scannerJob}
-              onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
-              onOpenItemInMarket={(typeId, regionId) => {
-                setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
-                setActiveTab('market');
-              }}
-              onNotify={notify}
-            />
-          )}
+                scannerJob={scannerJob}
+                onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
+                onOpenItemInMarket={(typeId, regionId) => {
+                  setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
+                  setActiveTab('market');
+                }}
+                onNotify={notify}
+              />
+            )}
+          </ErrorBoundary>
         </main>
       </div>
 

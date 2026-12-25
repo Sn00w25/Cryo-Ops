@@ -14,7 +14,10 @@ const ALLOWED_GITHUB_HOSTS = new Set([
   'codeload.github.com',
 ]);
 const AUTH_ALLOWED_HOSTS = new Set(['api.github.com', 'github.com']);
-const MAX_UPDATE_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB safety cap
+const MAX_UPDATE_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB compressed download cap
+const MAX_UNCOMPRESSED_ENTRY_BYTES = 50 * 1024 * 1024; // 50 MB max per extracted file
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MB max total extracted size
+const GITHUB_FETCH_TIMEOUT_MS = 30_000;
 const UPDATE_ASSET_NAME = 'Cryo-Ops-Update.zip';
 const PORTABLE_ASSET_NAME = 'Cryo-Ops-Windows-Portable.zip';
 const RESTART_EXIT_CODE = 42;
@@ -159,6 +162,7 @@ async function fetchGithubSafe(
       method: 'GET',
       headers,
       redirect: 'manual',
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
     });
 
     if (res.status >= 300 && res.status < 400) {
@@ -356,6 +360,7 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): number {
 
   let offset = cdOffset;
   let filesWritten = 0;
+  let totalUncompressedBytes = 0;
 
   for (let i = 0; i < totalEntries; i++) {
     if (offset + 46 > zipBuffer.length || zipBuffer.readUInt32LE(offset) !== 0x02014b50) {
@@ -377,6 +382,14 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): number {
     const unixMode = (externalAttr >>> 16) & 0o170000;
     if (unixMode === 0o120000) {
       throw new Error(`Unsicherer Symlink im Update-Archiv abgelehnt: ${rawName}`);
+    }
+
+    // Guard against oversized entries / decompression bombs before inflating
+    if (uncompressedSize > MAX_UNCOMPRESSED_ENTRY_BYTES) {
+      throw new Error(`Datei im Update-Archiv überschreitet das Größenlimit: ${rawName}`);
+    }
+    if (totalUncompressedBytes + uncompressedSize > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error('Entpackte Gesamtgröße des Update-Archivs überschreitet das Sicherheitslimit.');
     }
 
     const normalized = rawName.replace(/\\/g, '/');
@@ -419,13 +432,30 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): number {
     if (method === 0) {
       content = compressedData;
     } else if (method === 8) {
-      content = zlib.inflateRawSync(compressedData);
+      try {
+        content = zlib.inflateRawSync(compressedData, {
+          maxOutputLength: Math.min(
+            MAX_UNCOMPRESSED_ENTRY_BYTES,
+            MAX_TOTAL_UNCOMPRESSED_BYTES - totalUncompressedBytes,
+          ),
+        });
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ERR_BUFFER_TOO_LARGE' || code === 'ERR_OUT_OF_RANGE') {
+          throw new Error(`Update-Archiv überschreitet das Entpack-Sicherheitslimit (${normalized}).`);
+        }
+        throw err;
+      }
     } else {
       throw new Error(`Nicht unterstützte ZIP-Kompression (Methode ${method}).`);
     }
 
     if (content.length !== uncompressedSize) {
       throw new Error(`Größenprüfung fehlgeschlagen für ${normalized}.`);
+    }
+    totalUncompressedBytes += content.length;
+    if (totalUncompressedBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error('Entpackte Gesamtgröße des Update-Archivs überschreitet das Sicherheitslimit.');
     }
 
     fs.mkdirSync(path.dirname(destPath), { recursive: true });
