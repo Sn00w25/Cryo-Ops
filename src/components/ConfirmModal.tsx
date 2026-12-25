@@ -31,7 +31,7 @@ export function ConfirmModal({
       ? 'bg-[#fda4af] hover:bg-[#fecdd3] text-[#1a0b0e]'
       : tone === 'warn'
         ? 'bg-[#fcd34d] hover:bg-[#fde68a] text-[#1a1506]'
-        : 'bg-[#c4b5fd] hover:bg-[#ddd6fe] text-[#131022]';
+        : 'border border-[#38bdf8]/40 bg-[#172554] hover:bg-[#1e3a8a] text-[#dbeafe] shadow-[0_0_20px_-4px_rgba(56,189,248,0.45)]';
 
   return (
     <div

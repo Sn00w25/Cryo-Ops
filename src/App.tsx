@@ -4,6 +4,7 @@ import type {
   ExcludeFlags,
   FleetSession,
   RegionInfo,
+  ScannerJobStatus,
   ServerEvent,
   SessionDetail,
   SyncJobStatus,
@@ -14,8 +15,10 @@ import { Sidebar } from './components/Sidebar.tsx';
 import { TopNav, type ActiveTab } from './components/TopNav.tsx';
 import { FleetView } from './components/FleetView.tsx';
 import { MarketView } from './components/MarketView.tsx';
+import { ScannerView } from './components/ScannerView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
+import { CryoCheckbox } from './components/ModernControls.tsx';
 
 interface ToastItem {
   id: number;
@@ -36,6 +39,34 @@ const DEFAULT_SYNC: SyncJobStatus = {
   finishedAt: null,
 };
 
+const DEFAULT_SCANNER_JOB: ScannerJobStatus = {
+  running: false,
+  kind: 'idle',
+  label: '',
+  total: 0,
+  completed: 0,
+  failed: 0,
+  currentDetail: '',
+  lastError: null,
+  finishedAt: null,
+  budget: {
+    windowSeconds: 60,
+    totalLimitPerMin: 150,
+    manualReservedPerMin: 20,
+    manualMinSingleItemOps: 10,
+    scannerCapPerMin: 130,
+    manualUsedLastMin: 0,
+    scannerUsedLastMin: 0,
+    manualAvailableNow: 150,
+    scannerAvailableNow: 130,
+    historyLimitPerMin: 100,
+    historyUsedLastMin: 0,
+    errorLimitRemain: null,
+    errorLimitReset: null,
+    scannerPausedByErrorLimit: false,
+  },
+};
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('fleet');
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -45,6 +76,12 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncJobStatus>(DEFAULT_SYNC);
+  const [scannerJob, setScannerJob] = useState<ScannerJobStatus>(DEFAULT_SCANNER_JOB);
+  const [marketExternalSelection, setMarketExternalSelection] = useState<{
+    typeId: number;
+    regionId: number;
+    seq: number;
+  } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<FleetSession | null>(null);
   const [deleteFilesToo, setDeleteFilesToo] = useState(true);
@@ -144,6 +181,8 @@ export default function App() {
           setWatcher(data.status);
         } else if (data.type === 'sync_progress') {
           setSyncStatus(data.status);
+        } else if (data.type === 'scanner_progress') {
+          setScannerJob(data.status);
         } else if (data.type === 'sessions_changed') {
           void fetchSessions();
           if (activeSessionId) void fetchSessionDetail(activeSessionId);
@@ -427,7 +466,7 @@ export default function App() {
               onResolveAndFetchPrices={(s) => void handleResolveAndFetchPrices(s)}
               onUploadFile={(sid, fn, content) => void handleUploadFile(sid, fn, content)}
             />
-          ) : (
+          ) : activeTab === 'market' ? (
             <MarketView
               regions={regions}
               defaultRegionId={settings?.defaultRegionId ?? 10000002}
@@ -446,6 +485,28 @@ export default function App() {
               onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
               onNotify={notify}
               onRegionsUpdated={setRegions}
+              externalSelection={marketExternalSelection}
+            />
+          ) : (
+            <ScannerView
+              regions={regions}
+              defaultRegionId={settings?.defaultRegionId ?? 10000002}
+              excludeFlags={
+                settings?.excludeFlags ?? {
+                  nullsec: false,
+                  lowsec: false,
+                  highsec: false,
+                  npcStations: false,
+                  playerStations: false,
+                }
+              }
+              scannerJob={scannerJob}
+              onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
+              onOpenItemInMarket={(typeId, regionId) => {
+                setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
+                setActiveTab('market');
+              }}
+              onNotify={notify}
             />
           )}
         </main>
@@ -461,12 +522,12 @@ export default function App() {
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDeleteSession()}
       >
-        <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/[0.08] bg-[#0d1015] p-3.5 text-xs text-[#d5d9e0] transition-colors hover:border-white/[0.14]">
-          <input
-            type="checkbox"
+        <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-white/[0.08] bg-[#0d1015] p-3.5 text-xs text-[#d5d9e0] select-none transition-colors hover:border-white/[0.14]">
+          <CryoCheckbox
             checked={deleteFilesToo}
-            onChange={(e) => setDeleteFilesToo(e.target.checked)}
-            className="accent-red-500"
+            tone="danger"
+            onChange={() => setDeleteFilesToo((v) => !v)}
+            ariaLabel="Verschobene Log-Dateien ebenfalls löschen"
           />
           <span>Verschobene Log-Dateien in <span className="font-mono">imported-logs/{deleteTarget?.id}/</span> ebenfalls löschen</span>
         </label>

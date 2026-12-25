@@ -1,7 +1,7 @@
-import { ArrowDownToLine, BarChart3, Layers, Power } from 'lucide-react';
+import { ArrowDownToLine, BarChart3, Layers, Power, Radar } from 'lucide-react';
 import type { UpdateStatus, WatcherStatus } from '../../shared/types.ts';
 
-export type ActiveTab = 'fleet' | 'market';
+export type ActiveTab = 'fleet' | 'market' | 'scanner';
 
 interface TopNavProps {
   activeTab: ActiveTab;
@@ -46,26 +46,38 @@ export function TopNav({
           <button
             type="button"
             onClick={() => onSelectTab('fleet')}
-            className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
+            className={`flex items-center gap-2 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
               activeTab === 'fleet'
-                ? 'bg-[#c4b5fd]/16 text-[#f3f5f8] shadow-[inset_0_1px_0_0_rgba(196,181,253,0.18)]'
-                : 'text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
+                ? 'border-[#38bdf8]/40 bg-[#172554]/90 text-[#e0f2fe] shadow-[0_0_18px_-4px_rgba(56,189,248,0.45),inset_0_1px_0_0_rgba(186,230,253,0.16)]'
+                : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
             }`}
           >
-            <Layers className={`h-4 w-4 shrink-0 ${activeTab === 'fleet' ? 'text-[#c4b5fd]' : ''}`} />
+            <Layers className={`h-4 w-4 shrink-0 ${activeTab === 'fleet' ? 'text-[#7dd3fc] drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]' : ''}`} />
             <span>Aktive Fleet & Mining</span>
           </button>
           <button
             type="button"
             onClick={() => onSelectTab('market')}
-            className={`flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
+            className={`flex items-center gap-2 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
               activeTab === 'market'
-                ? 'bg-[#93c5fd]/16 text-[#f3f5f8] shadow-[inset_0_1px_0_0_rgba(147,197,253,0.2)]'
-                : 'text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
+                ? 'border-[#4ade80]/40 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_18px_-4px_rgba(34,197,94,0.48),inset_0_1px_0_0_rgba(187,247,208,0.18)]'
+                : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
             }`}
           >
-            <BarChart3 className={`h-4 w-4 shrink-0 ${activeTab === 'market' ? 'text-[#93c5fd]' : ''}`} />
+            <BarChart3 className={`h-4 w-4 shrink-0 ${activeTab === 'market' ? 'text-[#4ade80] drop-shadow-[0_0_6px_rgba(34,197,94,0.68)]' : ''}`} />
             <span>Markt & Preise</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab('scanner')}
+            className={`flex items-center gap-2 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
+              activeTab === 'scanner'
+                ? 'border-[#fbbf24]/45 bg-[#451a03]/90 text-[#fef3c7] shadow-[0_0_18px_-4px_rgba(251,191,36,0.45),inset_0_1px_0_0_rgba(253,230,138,0.18)]'
+                : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
+            }`}
+          >
+            <Radar className={`h-4 w-4 shrink-0 ${activeTab === 'scanner' ? 'text-[#fbbf24] drop-shadow-[0_0_6px_rgba(251,191,36,0.68)]' : ''}`} />
+            <span>Market Scanner</span>
           </button>
         </nav>
       </div>

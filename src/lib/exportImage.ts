@@ -192,7 +192,7 @@ export async function exportPayoutReportImage({
   ctx.fillStyle = COLORS.bg;
   ctx.fillRect(0, 0, width, height);
   const grad = ctx.createRadialGradient(width * 0.5, -80, 20, width * 0.5, -80, width * 0.65);
-  grad.addColorStop(0, 'rgba(196, 181, 253, 0.08)');
+  grad.addColorStop(0, 'rgba(30, 58, 138, 0.28)');
   grad.addColorStop(1, 'rgba(10, 12, 16, 0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, 420);

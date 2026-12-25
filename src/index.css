@@ -8,9 +8,9 @@
   --color-surface-elevated: #181c24;
   --color-border-subtle: rgba(255, 255, 255, 0.07);
   --color-border-strong: rgba(255, 255, 255, 0.13);
-  --color-accent: #93c5fd;
-  --color-accent-bright: #bfdbfe;
-  --color-accent-lavender: #c4b5fd;
+  --color-accent: #172554;
+  --color-accent-bright: #38bdf8;
+  --color-accent-ice: #93c5fd;
   --color-accent-mint: #86efac;
   --color-accent-rose: #fda4af;
   --color-accent-peach: #fcd34d;
@@ -26,8 +26,9 @@
     height: 100%;
     background-color: #0a0c10;
     background-image:
-      radial-gradient(ellipse 65% 45% at 20% -10%, rgba(196, 181, 253, 0.055), transparent 60%),
-      radial-gradient(ellipse 65% 45% at 80% -10%, rgba(147, 197, 253, 0.05), transparent 60%);
+      radial-gradient(ellipse 55% 42% at 15% -10%, rgba(30, 58, 138, 0.22), transparent 62%),
+      radial-gradient(ellipse 50% 40% at 52% -12%, rgba(6, 95, 70, 0.2), transparent 62%),
+      radial-gradient(ellipse 55% 42% at 88% -10%, rgba(120, 53, 15, 0.18), transparent 62%);
     color: #f3f5f8;
     font-family: "Manrope", system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;

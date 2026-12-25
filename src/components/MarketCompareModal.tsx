@@ -321,7 +321,7 @@ export function MarketCompareModal({
         {/* Modal Header */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] px-6 py-4">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 font-mono text-[10px] tracking-[0.14em] text-[#93c5fd] uppercase">
+            <div className="flex items-center gap-2 font-mono text-[10px] tracking-[0.14em] text-[#4ade80] uppercase">
               <Globe className="h-3.5 w-3.5" />
               <span>Regions-Preisvergleich (ohne Wurmlöcher)</span>
             </div>
@@ -334,8 +334,10 @@ export function MarketCompareModal({
                 type="button"
                 disabled={scanning}
                 onClick={() => setScope('hubs')}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
-                  scope === 'hubs' ? 'bg-[#1f2530] text-[#93c5fd]' : 'text-[#98a2b3] hover:text-[#f3f5f8]'
+                className={`rounded-md border px-3 py-1 text-xs font-medium transition-all whitespace-nowrap disabled:opacity-60 ${
+                  scope === 'hubs'
+                    ? 'border-[#4ade80]/35 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_14px_-4px_rgba(34,197,94,0.45)]'
+                    : 'border-transparent text-[#98a2b3] hover:text-[#f3f5f8]'
                 }`}
               >
                 Trade-Hubs
@@ -344,8 +346,10 @@ export function MarketCompareModal({
                 type="button"
                 disabled={scanning}
                 onClick={() => setScope('all')}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
-                  scope === 'all' ? 'bg-[#1f2530] text-[#93c5fd]' : 'text-[#98a2b3] hover:text-[#f3f5f8]'
+                className={`rounded-md border px-3 py-1 text-xs font-medium transition-all whitespace-nowrap disabled:opacity-60 ${
+                  scope === 'all'
+                    ? 'border-[#4ade80]/35 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_14px_-4px_rgba(34,197,94,0.45)]'
+                    : 'border-transparent text-[#98a2b3] hover:text-[#f3f5f8]'
                 }`}
               >
                 Alle Regionen
@@ -366,7 +370,7 @@ export function MarketCompareModal({
                 type="button"
                 disabled={loadingCache}
                 onClick={() => void runScan(scope)}
-                className="flex items-center gap-1.5 rounded-lg bg-[#c4b5fd] px-3 py-1.5 text-xs font-semibold text-[#131022] transition-colors hover:bg-[#ddd6fe] disabled:opacity-60 whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46] px-3 py-1.5 text-xs font-semibold text-[#dcfce7] shadow-[0_0_20px_-4px_rgba(34,197,94,0.48)] transition-all hover:bg-[#047857] disabled:opacity-60 whitespace-nowrap"
               >
                 {scopedQuotes.length > 0 ? (
                   <>
@@ -399,14 +403,14 @@ export function MarketCompareModal({
             <div className="flex items-center justify-between font-mono text-[11px] text-[#98a2b3] tabular-nums">
               <span>{statusText}</span>
               {progress.total > 0 && (
-                <span className="text-[#93c5fd]">
+                <span className="text-[#4ade80]">
                   {Math.round((progress.completed / progress.total) * 100)} %
                 </span>
               )}
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
               <div
-                className="h-full rounded-full bg-[#93c5fd] transition-all duration-200"
+                className="h-full rounded-full bg-[#22c55e] shadow-[0_0_10px_rgba(34,197,94,0.65)] transition-all duration-200"
                 style={{
                   width: `${
                     progress.total > 0
@@ -652,7 +656,7 @@ export function MarketCompareModal({
                         <div className="flex items-center gap-2">
                           <span className="font-medium text-[#f3f5f8]">{q.regionName}</span>
                           {q.hubName && (
-                            <span className="font-mono text-[10px] text-[#c4b5fd]">
+                            <span className="font-mono text-[10px] text-[#4ade80]">
                               {q.hubName}
                             </span>
                           )}

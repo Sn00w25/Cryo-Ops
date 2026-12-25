@@ -65,7 +65,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={() => setCreating((v) => !v)}
-            className="rounded-md p-0.5 text-[#98a2b3] transition-colors hover:bg-white/[0.06] hover:text-[#c4b5fd]"
+            className="rounded-md p-0.5 text-[#98a2b3] transition-colors hover:bg-white/[0.06] hover:text-[#38bdf8]"
             title="Neue Session anlegen"
             aria-label="Neue Session anlegen"
           >
@@ -81,12 +81,12 @@ export function Sidebar({
               onChange={(e) => setNewName(e.target.value)}
               placeholder="z. B. Ice Belt Op"
               autoFocus
-              className="w-full rounded-lg border border-white/[0.12] bg-[#151921] px-3 py-1.5 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#c4b5fd]/70 focus:outline-none"
+              className="w-full rounded-lg border border-white/[0.12] bg-[#151921] px-3 py-1.5 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#38bdf8]/65 focus:outline-none"
             />
             <div className="mt-2 flex gap-2">
               <button
                 type="submit"
-                className="flex-1 rounded-lg bg-[#c4b5fd] px-2 py-1.5 text-xs font-semibold text-[#131022] transition-colors hover:bg-[#ddd6fe]"
+                className="flex-1 rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-2 py-1.5 text-xs font-semibold text-[#dbeafe] shadow-[0_0_18px_-4px_rgba(56,189,248,0.45)] transition-all hover:bg-[#1e3a8a]"
               >
                 Erstellen
               </button>
@@ -118,10 +118,10 @@ export function Sidebar({
                     <button
                       type="button"
                       onClick={() => onSelectSession(s.id)}
-                      className={`w-full rounded-lg px-3 py-2.5 pr-9 text-left transition-all duration-150 ${
+                      className={`w-full rounded-lg border px-3 py-2.5 pr-9 text-left transition-all duration-150 ${
                         isSelected
-                          ? 'bg-white/[0.07] text-[#f3f5f8]'
-                          : 'text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
+                          ? 'border-[#38bdf8]/30 bg-[#172554]/65 text-[#e0f2fe] shadow-[0_0_16px_-6px_rgba(56,189,248,0.4)]'
+                          : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
                       }`}
                     >
                       <div className="flex items-center gap-1.5">
@@ -191,12 +191,12 @@ export function Sidebar({
               value={pathDraft}
               onChange={(e) => setPathDraft(e.target.value)}
               placeholder="C:\Users\...\EVE\logs\Fleetlogs"
-              className="w-full rounded-lg border border-white/[0.12] bg-[#151921] px-2.5 py-1.5 font-mono text-[11px] text-[#f3f5f8] transition-colors focus:border-[#93c5fd]/70 focus:outline-none"
+              className="w-full rounded-lg border border-white/[0.12] bg-[#151921] px-2.5 py-1.5 font-mono text-[11px] text-[#f3f5f8] transition-colors focus:border-[#38bdf8]/65 focus:outline-none"
             />
             <div className="flex gap-2">
               <button
                 type="submit"
-                className="flex-1 rounded-lg bg-[#93c5fd] px-2 py-1 text-[11px] font-semibold text-[#0c1524] transition-colors hover:bg-[#bfdbfe]"
+                className="flex-1 rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-2 py-1 text-[11px] font-semibold text-[#dbeafe] shadow-[0_0_16px_-4px_rgba(56,189,248,0.45)] transition-all hover:bg-[#1e3a8a]"
               >
                 Speichern
               </button>

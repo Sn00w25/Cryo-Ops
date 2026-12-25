@@ -22,6 +22,7 @@ import {
   pickLatestLootEntries,
 } from '../lib/format.ts';
 import { exportPayoutReportImage } from '../lib/exportImage.ts';
+import { CryoCheckbox, CryoToggle } from './ModernControls.tsx';
 
 type FleetSubView = 'payout' | 'matrix' | 'raw';
 
@@ -391,7 +392,7 @@ export function FleetView({
                   if (e.key === 'Escape') setEditingTitle(false);
                 }}
                 autoFocus
-                className="mt-1 rounded-lg border border-[#c4b5fd] bg-[#12151b] px-2.5 py-0.5 text-3xl font-bold tracking-tight text-[#f3f5f8] focus:outline-none"
+                className="mt-1 rounded-lg border border-[#38bdf8]/60 bg-[#0f172a] px-2.5 py-0.5 text-3xl font-bold tracking-tight text-[#f3f5f8] shadow-[0_0_16px_-5px_rgba(56,189,248,0.45)] focus:outline-none"
               />
             ) : (
               <h1
@@ -429,7 +430,7 @@ export function FleetView({
                     if (e.key === 'Escape') setEditingRate(false);
                   }}
                   autoFocus
-                  className="w-20 rounded-lg border border-[#c4b5fd] bg-[#12151b] px-2 py-0.5 text-right font-mono text-2xl font-bold text-[#f3f5f8] tabular-nums focus:outline-none"
+                  className="w-20 rounded-lg border border-[#38bdf8]/60 bg-[#0f172a] px-2 py-0.5 text-right font-mono text-2xl font-bold text-[#f3f5f8] tabular-nums shadow-[0_0_16px_-5px_rgba(56,189,248,0.45)] focus:outline-none"
                 />
                 <span className="font-mono text-2xl font-bold text-[#f3f5f8]">%</span>
               </div>
@@ -448,7 +449,7 @@ export function FleetView({
                   setEditingRate(true);
                 }}
                 title="Klicken zum Ändern der Payout-Rate"
-                className="mt-1 font-mono text-3xl font-bold tracking-tight text-[#f3f5f8] tabular-nums transition-colors hover:text-[#c4b5fd]"
+                className="mt-1 font-mono text-3xl font-bold tracking-tight text-[#f3f5f8] tabular-nums transition-colors hover:text-[#7dd3fc]"
               >
                 {session.payoutRate} %
               </button>
@@ -472,8 +473,10 @@ export function FleetView({
                   key={key}
                   type="button"
                   onClick={() => setSubView(key)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    subView === key ? 'bg-[#1e2430] text-[#f3f5f8]' : 'text-[#98a2b3] hover:text-[#f3f5f8]'
+                  className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-all whitespace-nowrap ${
+                    subView === key
+                      ? 'border-[#38bdf8]/35 bg-[#172554]/85 text-[#e0f2fe] shadow-[0_0_14px_-4px_rgba(56,189,248,0.4)]'
+                      : 'border-transparent text-[#98a2b3] hover:text-[#f3f5f8]'
                   }`}
                 >
                   {label}
@@ -486,7 +489,7 @@ export function FleetView({
               value={session.priceRegionId}
               disabled={isFrozen}
               onChange={(e) => onUpdateSession(session.id, { priceRegionId: Number(e.target.value) })}
-              className="rounded-lg border border-white/[0.08] bg-[#171b22] px-3 py-1.5 text-xs text-[#f3f5f8] transition-colors focus:border-[#c4b5fd]/70 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+              className="rounded-lg border border-white/[0.08] bg-[#171b22] px-3 py-1.5 text-xs text-[#f3f5f8] transition-colors focus:border-[#38bdf8]/65 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
               title={isFrozen ? 'Region gesperrt – Session ist eingefroren' : 'Handelshub für Buy-Order-Live-Preise'}
             >
               {hubRegions.map((r) => (
@@ -503,7 +506,7 @@ export function FleetView({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Pilot oder Erz filtern…"
-                className="w-48 rounded-lg border border-white/[0.08] bg-[#171b22] py-1.5 pr-3 pl-8 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#93c5fd]/70 focus:outline-none"
+                className="w-48 rounded-lg border border-white/[0.08] bg-[#171b22] py-1.5 pr-3 pl-8 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#38bdf8]/65 focus:outline-none"
               />
             </div>
           </div>
@@ -531,7 +534,7 @@ export function FleetView({
               onClick={() => onResolveAndFetchPrices(session)}
               disabled={isFrozen || syncRunning || detail.entries.length === 0}
               title={isFrozen ? 'Preise sind eingefroren – erst entsperren' : 'Live-Buy-Order-Preise & Porträts aktualisieren'}
-              className="btn-modern flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#c4b5fd] hover:border-[#c4b5fd]/60 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-3 py-1.5 text-xs font-medium text-[#dbeafe] shadow-[0_0_18px_-4px_rgba(56,189,248,0.45)] transition-all hover:border-[#38bdf8]/65 hover:bg-[#1e3a8a] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncRunning ? 'animate-spin' : ''}`} />
               <span>ESI-Preise & Porträts laden</span>
@@ -569,11 +572,11 @@ export function FleetView({
 
         {/* Frozen historical price banner */}
         {isFrozen && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-400/25 bg-sky-500/[0.06] px-4 py-2.5 text-xs text-sky-200">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#38bdf8]/35 bg-[#172554]/45 px-4 py-2.5 text-xs text-[#dbeafe] shadow-[0_0_20px_-8px_rgba(56,189,248,0.4)]">
             <div className="flex items-center gap-2">
-              <Lock className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+              <Lock className="h-3.5 w-3.5 shrink-0 text-[#7dd3fc]" />
               <span>
-                <strong className="font-semibold text-sky-100">Session abgeschlossen – Preise eingefroren</strong>
+                <strong className="font-semibold text-[#e0f2fe]">Session abgeschlossen – Preise eingefroren</strong>
                 {session.frozenAt ? ` (Stand: ${formatDateTime(session.frozenAt)})` : ''}.
                 {' '}Neue Markt-Abrufe verändern diese Abrechnung nicht mehr.
               </span>
@@ -581,7 +584,7 @@ export function FleetView({
             <button
               type="button"
               onClick={() => onUpdateSession(session.id, { status: 'active' })}
-              className="flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition-colors hover:border-sky-300/60 hover:bg-sky-500/20 hover:text-white whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-2.5 py-1 text-[11px] font-semibold text-[#dbeafe] shadow-[0_0_14px_-4px_rgba(56,189,248,0.45)] transition-all hover:border-[#38bdf8]/65 hover:bg-[#1e3a8a] hover:text-white whitespace-nowrap"
             >
               <Unlock className="h-3 w-3" />
               <span>Entsperren & live berechnen</span>
@@ -618,7 +621,7 @@ export function FleetView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="rounded-lg bg-[#c4b5fd] px-4 py-2 text-xs font-semibold text-[#131022] shadow-[0_0_20px_-6px_rgba(196,181,253,0.4)] transition-colors hover:bg-[#ddd6fe]"
+                className="rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-4 py-2 text-xs font-semibold text-[#dbeafe] shadow-[0_0_20px_-4px_rgba(56,189,248,0.45)] transition-all hover:bg-[#1e3a8a]"
               >
                 Datei auswählen
               </button>
@@ -661,9 +664,9 @@ export function FleetView({
                   </div>
                 </div>
 
-                <label
-                  className={`flex items-center gap-2 select-none ${
-                    isFrozen ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+                <div
+                  className={`flex items-center gap-2.5 select-none ${
+                    isFrozen ? 'cursor-not-allowed opacity-50' : ''
                   }`}
                   title={
                     isFrozen
@@ -671,24 +674,37 @@ export function FleetView({
                       : 'Verwendet automatisch den Compressed-Preis für alle Items, die in EVE komprimiert werden können (ignoriert Batch Compressed)'
                   }
                 >
-                  <input
-                    type="checkbox"
+                  <CryoToggle
                     checked={Boolean(session.autoCompress)}
                     disabled={isFrozen}
+                    tone="glow"
                     onChange={() =>
                       onUpdateSession(session.id, { autoCompress: !session.autoCompress })
                     }
-                    className="h-3.5 w-3.5 cursor-pointer accent-[#c4b5fd] disabled:cursor-not-allowed"
+                    ariaLabel="Compressed-Preise für alle komprimierbaren Items umschalten"
                   />
-                  <span className="font-medium text-[#d5d9e0]">
-                    Compressed (alle komprimierbaren Items)
-                  </span>
-                  {session.autoCompress && compressedItemTypeCount > 0 && (
-                    <span className="font-mono text-[10px] text-[#c4b5fd] tabular-nums">
-                      ({compressedItemTypeCount} aktiv)
-                    </span>
-                  )}
-                </label>
+                  <button
+                    type="button"
+                    disabled={isFrozen}
+                    onClick={() =>
+                      onUpdateSession(session.id, { autoCompress: !session.autoCompress })
+                    }
+                    className={`flex items-center gap-1.5 text-left transition-colors ${
+                      isFrozen
+                        ? 'cursor-not-allowed text-[#98a2b3]'
+                        : session.autoCompress
+                          ? 'cursor-pointer font-medium text-[#e0f2fe] drop-shadow-[0_0_8px_rgba(125,211,252,0.35)]'
+                          : 'cursor-pointer font-medium text-[#d5d9e0] hover:text-white'
+                    }`}
+                  >
+                    <span>Compressed (alle komprimierbaren Items)</span>
+                    {session.autoCompress && compressedItemTypeCount > 0 && (
+                      <span className="font-mono text-[10px] text-[#7dd3fc] tabular-nums">
+                        ({compressedItemTypeCount} aktiv)
+                      </span>
+                    )}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -763,19 +779,15 @@ export function FleetView({
                     </div>
                     <div className="flex flex-col items-end justify-between self-stretch gap-2">
                       <label
-                        className="flex cursor-pointer items-center gap-1.5 font-mono text-[10px] tracking-[0.1em] text-[#98a2b3] uppercase select-none hover:text-[#f3f5f8]"
+                        className="flex cursor-pointer items-center gap-2 font-mono text-[10px] tracking-[0.1em] text-[#98a2b3] uppercase select-none transition-colors hover:text-[#f3f5f8]"
                         title={isPilotActive ? `Alle Items von ${pilot.characterName} abwählen` : `Alle Items von ${pilot.characterName} auswählen`}
                       >
                         <span>Export</span>
-                        <input
-                          type="checkbox"
+                        <CryoCheckbox
                           checked={isAllPilotSelected}
-                          ref={(el) => {
-                            if (el) el.indeterminate = isPartialPilotSelected;
-                          }}
+                          indeterminate={isPartialPilotSelected}
                           onChange={() => togglePilot(pilot.characterName)}
-                          aria-label={`Alle Items von ${pilot.characterName} für Export auswählen`}
-                          className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
+                          ariaLabel={`Alle Items von ${pilot.characterName} für Export auswählen`}
                         />
                       </label>
                       <div className="font-mono text-[11px] tracking-[0.1em] text-[#98a2b3] uppercase tabular-nums whitespace-nowrap">
@@ -818,8 +830,7 @@ export function FleetView({
                               }`}
                             >
                               <td className="py-2.5 pr-2 text-center">
-                                <input
-                                  type="checkbox"
+                                <CryoCheckbox
                                   checked={isItemSelected}
                                   onChange={() => togglePilotItem(pilot.characterName, item.itemName)}
                                   title={
@@ -827,8 +838,7 @@ export function FleetView({
                                       ? `${item.itemName} bei ${pilot.characterName} vom Export ausschließen`
                                       : `${item.itemName} bei ${pilot.characterName} zum Export hinzuzählen`
                                   }
-                                  aria-label={`${item.itemName} von ${pilot.characterName} für Export auswählen`}
-                                  className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
+                                  ariaLabel={`${item.itemName} von ${pilot.characterName} für Export auswählen`}
                                 />
                               </td>
                               <td className="w-full max-w-0 py-2.5 pr-3 text-[#d5d9e0]">
@@ -842,7 +852,7 @@ export function FleetView({
                                   </span>
                                   {item.isCompressed && (
                                     <span
-                                      className="shrink-0 font-mono text-[10px] font-semibold text-[#c4b5fd]"
+                                      className="shrink-0 font-mono text-[10px] font-semibold text-[#7dd3fc] drop-shadow-[0_0_6px_rgba(125,211,252,0.45)]"
                                       title={`Bewertet als ${item.priceItemName}`}
                                     >
                                       [C]
@@ -892,7 +902,7 @@ export function FleetView({
                 <div className="flex items-baseline gap-3">
                   <h2 className="text-xl font-bold tracking-tight text-[#f3f5f8] uppercase">Summary</h2>
                   {hasPartialSelection && (
-                    <span className="font-mono text-[11px] tracking-[0.08em] text-[#c4b5fd] uppercase tabular-nums">
+                    <span className="font-mono text-[11px] tracking-[0.08em] text-[#7dd3fc] uppercase tabular-nums">
                       Auswahl ({selectedItemCount}/{allItemKeys.length} Items)
                     </span>
                   )}
@@ -960,16 +970,12 @@ export function FleetView({
               <thead>
                 <tr className="border-b border-white/[0.07] bg-[#161a22] font-mono text-[11px] text-[#98a2b3] uppercase">
                   <th className="sticky left-0 w-10 bg-[#161a22] px-3 py-3 text-center">
-                    <input
-                      type="checkbox"
+                    <CryoCheckbox
                       checked={allSelected}
-                      ref={(el) => {
-                        if (el) el.indeterminate = hasPartialSelection;
-                      }}
+                      indeterminate={hasPartialSelection}
                       onChange={() => (allSelected ? selectNoItems() : selectAllItems())}
                       title={allSelected ? 'Alle abwählen' : 'Alle auswählen'}
-                      aria-label="Alle Items für Export auswählen"
-                      className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
+                      ariaLabel="Alle Items für Export auswählen"
                     />
                   </th>
                   <th className="sticky left-10 bg-[#161a22] px-4 py-3 text-left font-medium">Pilot</th>
@@ -1000,15 +1006,11 @@ export function FleetView({
                       }`}
                     >
                       <td className="sticky left-0 bg-[#12151b] px-3 py-2.5 text-center">
-                        <input
-                          type="checkbox"
+                        <CryoCheckbox
                           checked={isAllSel}
-                          ref={(el) => {
-                            if (el) el.indeterminate = isPartSel;
-                          }}
+                          indeterminate={isPartSel}
                           onChange={() => togglePilot(row.pilot)}
-                          aria-label={`${row.pilot} für Export auswählen`}
-                          className="h-3.5 w-3.5 cursor-pointer accent-[#93c5fd]"
+                          ariaLabel={`${row.pilot} für Export auswählen`}
                         />
                       </td>
                       <td className="sticky left-10 bg-[#12151b] px-4 py-2.5 font-medium text-[#f3f5f8] whitespace-nowrap">

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
@@ -14,7 +16,6 @@ import {
   Square,
   TrendingDown,
   TrendingUp,
-  AlertTriangle,
 } from 'lucide-react';
 import {
   Area,
@@ -51,6 +52,12 @@ import {
 } from '../lib/format.ts';
 import { ConfirmModal } from './ConfirmModal.tsx';
 import { MarketCompareModal } from './MarketCompareModal.tsx';
+import {
+  MarketLiquidityCard,
+  type LiquidityBandKey,
+  type LiquidityDays,
+} from './MarketLiquidityCard.tsx';
+import { CryoCheckbox } from './ModernControls.tsx';
 
 type RangeKey = '500' | '365' | '90' | '30' | '15' | '5' | 'live';
 
@@ -64,6 +71,7 @@ interface MarketViewProps {
   onUpdateExcludeFlags: (flags: ExcludeFlags) => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', message: string) => void;
   onRegionsUpdated: (regions: RegionInfo[]) => void;
+  externalSelection?: { typeId: number; regionId: number; seq: number } | null;
 }
 
 const EXCLUDE_LABELS: Array<{ key: keyof ExcludeFlags; label: string }> = [
@@ -228,8 +236,9 @@ export function MarketView({
   onUpdateExcludeFlags,
   onNotify,
   onRegionsUpdated,
+  externalSelection,
 }: MarketViewProps) {
-  const [regionId, setRegionId] = useState<number>(defaultRegionId);
+  const [regionId, setRegionId] = useState<number>(externalSelection?.regionId ?? defaultRegionId);
   const [groups, setGroups] = useState<MarketGroup[]>([]);
   const [groupsLoadedOnce, setGroupsLoadedOnce] = useState(false);
   const [groupSyncRequested, setGroupSyncRequested] = useState(false);
@@ -244,6 +253,9 @@ export function MarketView({
   const [range, setRange] = useState<RangeKey>('30');
   const [showMedian, setShowMedian] = useState(false);
   const [showRange, setShowRange] = useState(true);
+  const [showLiquidity, setShowLiquidity] = useState(false);
+  const [liquidityDays, setLiquidityDays] = useState<LiquidityDays>(14);
+  const [liquidityBand, setLiquidityBand] = useState<LiquidityBandKey>('pct5');
   const [syncBothInAdvanced, setSyncBothInAdvanced] = useState(false);
   const [stats, setStats] = useState<EsiStats | null>(null);
   const [loadingItems, setLoadingItems] = useState(false);
@@ -377,6 +389,13 @@ export function MarketView({
   }, [loadItems]);
 
   useEffect(() => {
+    if (!externalSelection) return;
+    setRegionId(externalSelection.regionId);
+    setFocusedTypeId(externalSelection.typeId);
+    recordRecentItems([externalSelection.typeId]);
+  }, [externalSelection, recordRecentItems]);
+
+  useEffect(() => {
     if (focusedTypeId != null) {
       void loadItemDetail(focusedTypeId);
     }
@@ -497,13 +516,22 @@ export function MarketView({
     return { includeHistory: true, includeOrders: false, forceHistory: false };
   };
 
-  const triggerPriceSync = async (typeIds: number[]) => {
+  const triggerPriceSync = async (
+    typeIds: number[],
+    modeOverride?: { includeHistory: boolean; includeOrders: boolean; forceHistory?: boolean },
+  ) => {
     if (typeIds.length === 0) {
       onNotify('warn', 'Bitte wähle zuerst mindestens ein Item oder eine Gruppe aus.');
       return;
     }
     recordRecentItems(typeIds);
-    const mode = resolveSyncMode();
+    const mode = modeOverride
+      ? {
+          includeHistory: modeOverride.includeHistory,
+          includeOrders: modeOverride.includeOrders,
+          forceHistory: modeOverride.forceHistory ?? false,
+        }
+      : resolveSyncMode();
     try {
       const estRes = await fetch('/api/market/sync/estimate', {
         method: 'POST',
@@ -652,7 +680,24 @@ export function MarketView({
     return Math.round(value).toLocaleString('de-DE');
   };
 
-  const yDomain = useMemo<[number, number] | ['auto', 'auto']>(() => {
+  const formatAxisIsk = (value: number): string => {
+    if (!Number.isFinite(value)) return '0';
+    const abs = Math.abs(value);
+    const fmt = (n: number) =>
+      n.toLocaleString('de-DE', {
+        minimumFractionDigits: 0,
+        maximumFractionDigits: Math.abs(n) >= 100 ? 1 : 2,
+      });
+    if (abs >= 1_000_000_000) return `${fmt(value / 1_000_000_000)} B`;
+    if (abs >= 1_000_000) return `${fmt(value / 1_000_000)} M`;
+    if (abs >= 1_000) return `${fmt(value / 1_000)} K`;
+    return fmt(value);
+  };
+
+  const yAxisScale = useMemo<{
+    domain: [number, number] | ['auto', 'auto'];
+    ticks?: number[];
+  }>(() => {
     const values =
       range === 'live'
         ? chartData
@@ -661,12 +706,34 @@ export function MarketView({
         : chartData
             .flatMap((d) => (showRange ? [d.primary, d.highest, d.lowest] : [d.primary]))
             .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
-    if (values.length === 0) return ['auto', 'auto'];
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const span = max - min;
-    const pad = span > 0 ? span * 0.14 : Math.max(min * 0.05, 1);
-    return [Math.max(0, min - pad), max + pad];
+    if (values.length === 0) return { domain: ['auto', 'auto'] };
+
+    const rawMin = Math.min(...values);
+    const rawMax = Math.max(...values);
+    const rawSpan = rawMax - rawMin;
+    const effectiveSpan = rawSpan > 0 ? rawSpan : Math.max(rawMin * 0.1, 1);
+
+    const roughStep = effectiveSpan / 4;
+    const magnitude = Math.pow(10, Math.floor(Math.log10(roughStep)));
+    const normalized = roughStep / magnitude;
+    let niceMultiplier = 1;
+    if (normalized <= 1) niceMultiplier = 1;
+    else if (normalized <= 2) niceMultiplier = 2;
+    else if (normalized <= 2.5) niceMultiplier = 2.5;
+    else if (normalized <= 5) niceMultiplier = 5;
+    else niceMultiplier = 10;
+    const step = niceMultiplier * magnitude;
+
+    const pad = rawSpan > 0 ? rawSpan * 0.08 : effectiveSpan * 0.5;
+    const niceMin = Math.max(0, Math.floor((rawMin - pad) / step) * step);
+    const niceMax = Math.ceil((rawMax + pad) / step) * step;
+
+    const ticks: number[] = [];
+    const count = Math.round((niceMax - niceMin) / step);
+    for (let i = 0; i <= Math.min(count, 8); i++) {
+      ticks.push(Number((niceMin + i * step).toPrecision(10)));
+    }
+    return { domain: [niceMin, niceMax], ticks };
   }, [chartData, range, showRange]);
 
   const medianPrice = useMemo<number | null>(() => {
@@ -809,10 +876,10 @@ export function MarketView({
       return (
         <div key={g.marketGroupId}>
           <div
-            className={`mx-2 flex items-center gap-1 rounded-lg pr-2 text-xs transition-colors duration-150 ${
+            className={`mx-2 flex items-center gap-1 rounded-lg border pr-2 text-xs transition-all duration-150 ${
               isSelected
-                ? 'bg-[#93c5fd]/12 text-[#93c5fd]'
-                : 'text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
+                ? 'border-[#4ade80]/30 bg-[#065f46]/65 text-[#dcfce7] shadow-[0_0_14px_-5px_rgba(34,197,94,0.45)]'
+                : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
             }`}
             style={{ paddingLeft: `${6 + depth * 12}px` }}
           >
@@ -886,7 +953,7 @@ export function MarketView({
               type="button"
               onClick={() => onSetAdvancedMode(false)}
               title="Zurück zur Standard-Ansicht"
-              className="flex items-center gap-1.5 rounded-lg border border-[#c4b5fd]/40 bg-[#c4b5fd]/14 px-3 py-1.5 font-sans text-xs font-medium text-[#ddd6fe] transition-colors hover:bg-[#c4b5fd]/22 whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46]/85 px-3 py-1.5 font-sans text-xs font-medium text-[#dcfce7] shadow-[0_0_16px_-4px_rgba(34,197,94,0.48)] transition-all hover:bg-[#047857] whitespace-nowrap"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>Standard-Ansicht</span>
@@ -897,7 +964,7 @@ export function MarketView({
               onClick={() => onSetAdvancedMode(true)}
               title="Erweiterte Markt-Optionen öffnen"
               aria-label="Erweiterte Markt-Optionen öffnen"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-[#171b22] text-[#98a2b3] transition-colors hover:border-[#c4b5fd]/50 hover:bg-[#1e232c] hover:text-[#c4b5fd]"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-[#171b22] text-[#98a2b3] transition-colors hover:border-[#4ade80]/55 hover:bg-[#1e232c] hover:text-[#4ade80]"
             >
               <Settings className="h-4 w-4" />
             </button>
@@ -935,7 +1002,7 @@ export function MarketView({
                     if (e.key === 'Escape') setShowSuggestions(false);
                   }}
                   placeholder="Item suchen (z. B. Veldspar)"
-                  className="w-full rounded-lg border border-white/[0.08] bg-[#171b22] py-1.5 pr-2.5 pl-8 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#93c5fd]/70 focus:outline-none"
+                  className="w-full rounded-lg border border-white/[0.08] bg-[#171b22] py-1.5 pr-2.5 pl-8 text-xs text-[#f3f5f8] placeholder-[#667085] transition-colors focus:border-[#4ade80]/60 focus:outline-none"
                 />
                 {showSuggestions &&
                   search.trim().length >= 2 &&
@@ -956,7 +1023,7 @@ export function MarketView({
                                 setSelectedGroupId(g.marketGroupId);
                                 setShowSuggestions(false);
                               }}
-                              className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs text-[#93c5fd] transition-colors hover:bg-white/[0.05]"
+                              className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs text-[#4ade80] transition-colors hover:bg-white/[0.05]"
                             >
                               <span className="truncate font-medium">{g.name}</span>
                               <span className="shrink-0 font-mono text-[10px] text-[#667085]">Gruppe</span>
@@ -1003,7 +1070,7 @@ export function MarketView({
                   onClick={() => void handleEsiSearch()}
                   disabled={lookingUpEsi || !search.trim()}
                   title="Exakten Item-Namen über ESI nachschlagen und lokal speichern"
-                  className="rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1.5 text-[11px] font-medium text-[#f3f5f8] transition-colors hover:border-[#c4b5fd]/60 hover:bg-[#1e232c] disabled:opacity-40 whitespace-nowrap"
+                  className="rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1.5 text-[11px] font-medium text-[#f3f5f8] transition-colors hover:border-[#4ade80]/60 hover:bg-[#1e232c] disabled:opacity-40 whitespace-nowrap"
                 >
                   {lookingUpEsi ? '…' : 'ESI'}
                 </button>
@@ -1014,7 +1081,7 @@ export function MarketView({
                 type="button"
                 onClick={() => void handleSyncGroups()}
                 disabled={syncStatus.running}
-                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1.5 text-[11px] font-medium text-[#98a2b3] transition-colors hover:border-white/[0.16] hover:bg-[#1e232c] hover:text-[#f3f5f8] disabled:opacity-40"
+                className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1.5 text-[11px] font-medium text-[#98a2b3] transition-colors hover:border-[#4ade80]/45 hover:bg-[#1e232c] hover:text-[#dcfce7] disabled:opacity-40"
               >
                 <Database className="h-3 w-3" />
                 <span>Marktgruppen aus ESI laden</span>
@@ -1028,7 +1095,7 @@ export function MarketView({
               <button
                 type="button"
                 onClick={() => setSelectedGroupId(null)}
-                className="text-[#93c5fd] hover:underline"
+                className="text-[#4ade80] hover:underline"
               >
                 Alle
               </button>
@@ -1055,7 +1122,7 @@ export function MarketView({
                     {syncStatus.running ? (
                       <div className="space-y-2.5">
                         <div className="flex items-center gap-2 text-xs font-medium text-[#f3f5f8]">
-                          <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#93c5fd]" />
+                          <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#4ade80]" />
                           <span>Lade Marktgruppen…</span>
                         </div>
                         <div className="font-mono text-[11px] text-[#98a2b3] tabular-nums">
@@ -1064,7 +1131,7 @@ export function MarketView({
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
                           <div
-                            className="h-full rounded-full bg-[#93c5fd] transition-all"
+                            className="h-full rounded-full bg-[#22c55e] shadow-[0_0_10px_rgba(34,197,94,0.65)] transition-all"
                             style={{
                               width: `${syncStatus.total > 0 ? Math.min(100, (syncStatus.completed / syncStatus.total) * 100) : 12}%`,
                             }}
@@ -1101,7 +1168,7 @@ export function MarketView({
                         <button
                           type="button"
                           onClick={() => void handleSyncGroups()}
-                          className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#93c5fd] px-3 py-2 text-xs font-semibold text-[#0c1524] transition-colors hover:bg-[#bfdbfe]"
+                          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46] px-3 py-2 text-xs font-semibold text-[#dcfce7] shadow-[0_0_20px_-4px_rgba(34,197,94,0.48)] transition-all hover:bg-[#047857]"
                         >
                           <Database className="h-3.5 w-3.5" />
                           <span>Marktgruppen laden</span>
@@ -1150,7 +1217,7 @@ export function MarketView({
                   onClick={() => setRegionId(hub.regionId)}
                   className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors duration-150 whitespace-nowrap ${
                     regionId === hub.regionId
-                      ? 'border-[#c4b5fd]/55 bg-[#c4b5fd]/12 text-[#ddd6fe]'
+                      ? 'border-[#4ade80]/45 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_16px_-4px_rgba(34,197,94,0.48)]'
                       : 'border-white/[0.08] bg-[#171b22] text-[#98a2b3] hover:border-white/[0.16] hover:text-[#f3f5f8]'
                   }`}
                 >
@@ -1160,7 +1227,7 @@ export function MarketView({
               <select
                 value={regionId}
                 onChange={(e) => setRegionId(Number(e.target.value))}
-                className="rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1 text-xs text-[#f3f5f8] transition-colors focus:border-[#c4b5fd]/70 focus:outline-none"
+                className="rounded-lg border border-white/[0.08] bg-[#171b22] px-2.5 py-1 text-xs text-[#f3f5f8] transition-colors focus:border-[#4ade80]/60 focus:outline-none"
               >
                 {regions.map((r) => (
                   <option key={r.regionId} value={r.regionId}>
@@ -1206,7 +1273,7 @@ export function MarketView({
                         ? 'Aktiver Reiter: Tag / Live · Ruft nur Live-Orders ab (Hinweis-Regel: alle 5 Min.)'
                         : 'Aktiver Reiter: Mehrtages-Ansicht · Ruft nur Market History ab (Hinweis-Regel: 1× täglich)'
                   }
-                  className="flex items-center gap-1.5 rounded-lg bg-[#c4b5fd] px-4 py-1.5 text-xs font-semibold text-[#131022] shadow-[0_0_20px_-6px_rgba(196,181,253,0.4)] transition-all duration-150 hover:bg-[#ddd6fe] disabled:opacity-40 whitespace-nowrap"
+                  className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46] px-4 py-1.5 text-xs font-semibold text-[#dcfce7] shadow-[0_0_20px_-4px_rgba(34,197,94,0.48)] transition-all duration-150 hover:bg-[#047857] disabled:opacity-40 whitespace-nowrap"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>
@@ -1250,17 +1317,17 @@ export function MarketView({
             {advancedMode && (
               <div className="flex items-center gap-4 text-[11px] text-[#98a2b3]">
                 <label
-                  className="group relative flex cursor-pointer items-center gap-1.5"
+                  className="group relative flex cursor-pointer items-center gap-2 select-none"
                   title="Standardmäßig richtet sich der Abruf nach dem aktiven Reiter: Tag/Live lädt nur Live-Orders (5-Min.-Hinweis), Mehrtages-Reiter laden nur Market History (1×-täglich-Hinweis). Mit dieser Option werden beide gemeinsam geladen."
                 >
-                  <input
-                    type="checkbox"
+                  <CryoCheckbox
                     checked={syncBothInAdvanced}
-                    onChange={(e) => setSyncBothInAdvanced(e.target.checked)}
-                    className="accent-[#c4b5fd]"
+                    tone="emerald"
+                    onChange={() => setSyncBothInAdvanced((v) => !v)}
+                    ariaLabel="Live + History gemeinsam abrufen"
                   />
-                  <span>Live + History gemeinsam abrufen</span>
-                  <Info className="h-3.5 w-3.5 text-[#667085] transition-colors group-hover:text-[#c4b5fd]" />
+                  <span className="transition-colors group-hover:text-[#f3f5f8]">Live + History gemeinsam abrufen</span>
+                  <Info className="h-3.5 w-3.5 text-[#667085] transition-colors group-hover:text-[#4ade80]" />
                 </label>
               </div>
             )}
@@ -1268,12 +1335,12 @@ export function MarketView({
 
           {/* Sync Progress Banner */}
           {syncStatus.running && (
-            <div className="mt-3 shrink-0 rounded-xl border border-[#93c5fd]/30 bg-[#12151b] px-4 py-3 shadow-lg">
+            <div className="mt-3 shrink-0 rounded-xl border border-[#4ade80]/35 bg-[#12151b] px-4 py-3 shadow-[0_0_20px_-8px_rgba(34,197,94,0.4)]">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#f3f5f8]">
                   Abruf läuft: <strong className="font-mono">{syncStatus.currentItem}</strong>
                 </span>
-                <span className="font-mono text-[#93c5fd] tabular-nums">
+                <span className="font-mono text-[#4ade80] tabular-nums">
                   {syncStatus.completed} / {syncStatus.total}
                   {syncStatus.skipped > 0 ? ` (${syncStatus.skipped} Cache)` : ''}
                   {syncStatus.failed > 0 ? ` · ${syncStatus.failed} Fehler` : ''}
@@ -1281,7 +1348,7 @@ export function MarketView({
               </div>
               <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
                 <div
-                  className="h-full rounded-full bg-[#93c5fd] transition-all"
+                  className="h-full rounded-full bg-[#22c55e] shadow-[0_0_10px_rgba(34,197,94,0.65)] transition-all"
                   style={{
                     width: `${syncStatus.total > 0 ? Math.min(100, (syncStatus.completed / syncStatus.total) * 100) : 0}%`,
                   }}
@@ -1319,17 +1386,19 @@ export function MarketView({
                   );
                   const isLive = range === 'live';
                   return (
-                  <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-[#98a2b3] tabular-nums">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[#98a2b3] tabular-nums">
                     <span>
                       5T Avg:{' '}
-                      <strong className={isLive ? 'text-[#c4b5fd]' : 'text-[#d5d9e0]'}>
+                      <strong className={isLive ? 'text-[#7dd3fc]' : 'text-[#e2e8f0]'}>
                         {formatIsk(focusedAvg5d, true)}
                       </strong>
                     </span>
+                    <span className="text-white/20" aria-hidden="true">·</span>
                     <span>
                       Schnitt 30T:{' '}
                       <strong className="text-[#f3f5f8]">{formatIsk(itemDetail.item.avg30d, true)}</strong>
                     </span>
+                    <span className="text-white/20" aria-hidden="true">·</span>
                     <span
                       title={getBuyAmpelTitle(
                         itemDetail.filteredSummary.sellMin,
@@ -1352,6 +1421,7 @@ export function MarketView({
                         {formatIsk(itemDetail.filteredSummary.sellMin, true)}
                       </strong>
                     </span>
+                    <span className="text-white/20" aria-hidden="true">·</span>
                     <span
                       title={getBuyAmpelTitle(
                         itemDetail.filteredSummary.buyMax,
@@ -1375,9 +1445,12 @@ export function MarketView({
                       </strong>
                     </span>
                     {itemDetail.filteredSummary.excludedCount > 0 && (
-                      <span className={isLive ? 'text-[#fda4af]/85' : 'text-[#98a2b3]'}>
-                        {itemDetail.filteredSummary.excludedCount} Orders ausgeblendet
-                      </span>
+                      <>
+                        <span className="text-white/20" aria-hidden="true">·</span>
+                        <span className={isLive ? 'text-[#fda4af]/85' : 'text-[#98a2b3]'}>
+                          {itemDetail.filteredSummary.excludedCount} Orders ausgeblendet
+                        </span>
+                      </>
                     )}
                   </div>
                   );
@@ -1400,8 +1473,10 @@ export function MarketView({
                         key={key}
                         type="button"
                         onClick={() => setRange(key)}
-                        className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                          range === key ? 'bg-[#1f2530] text-[#93c5fd]' : 'text-[#98a2b3] hover:text-[#f3f5f8]'
+                        className={`rounded-md border px-3 py-1 text-xs font-medium transition-all whitespace-nowrap ${
+                          range === key
+                            ? 'border-[#4ade80]/35 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_14px_-4px_rgba(34,197,94,0.45)]'
+                            : 'border-transparent text-[#98a2b3] hover:text-[#f3f5f8]'
                         }`}
                       >
                         {label}
@@ -1419,9 +1494,9 @@ export function MarketView({
                             ? `Median-Linie (${formatIsk(medianPrice, true)}) ein-/ausblenden`
                             : 'Median-Linie ein-/ausblenden'
                         }
-                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap ${
                           showMedian
-                            ? 'border-[#c4b5fd]/55 bg-[#c4b5fd]/14 text-[#ddd6fe]'
+                            ? 'border-[#4ade80]/45 bg-[#065f46]/75 text-[#dcfce7] shadow-[0_0_14px_-4px_rgba(34,197,94,0.45)]'
                             : 'border-white/[0.08] bg-[#0d1015] text-[#98a2b3] hover:border-white/[0.16] hover:text-[#f3f5f8]'
                         }`}
                       >
@@ -1443,15 +1518,30 @@ export function MarketView({
                   )}
 
                   {itemDetail && (
-                    <button
-                      type="button"
-                      onClick={() => setCompareOpen(true)}
-                      title="Besten Sell- und Buy-Preis dieses Items über alle Regionen (ohne Wurmlöcher) vergleichen"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#93c5fd]/35 bg-[#93c5fd]/[0.08] px-2.5 py-1 text-xs font-medium text-[#bfdbfe] transition-colors hover:border-[#93c5fd]/60 hover:bg-[#93c5fd]/[0.15] whitespace-nowrap"
-                    >
-                      <Globe className="h-3.5 w-3.5" />
-                      <span>Regionen vergleichen</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setShowLiquidity((v) => !v)}
+                        title="Liquidität & Markttiefe (Handelsvolumen vs. aktives Orderbuch) ein-/ausblenden"
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap ${
+                          showLiquidity
+                            ? 'border-[#4ade80]/50 bg-[#065f46]/85 text-[#dcfce7] shadow-[0_0_16px_-4px_rgba(34,197,94,0.5)]'
+                            : 'border-white/[0.08] bg-[#0d1015] text-[#98a2b3] hover:border-[#4ade80]/40 hover:text-[#f3f5f8]'
+                        }`}
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        <span>Liquidität</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCompareOpen(true)}
+                        title="Besten Sell- und Buy-Preis dieses Items über alle Regionen (ohne Wurmlöcher) vergleichen"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#4ade80]/40 bg-[#065f46]/70 px-2.5 py-1 text-xs font-medium text-[#dcfce7] shadow-[0_0_16px_-5px_rgba(34,197,94,0.45)] transition-all hover:border-[#4ade80]/65 hover:bg-[#047857] whitespace-nowrap"
+                      >
+                        <Globe className="h-3.5 w-3.5" />
+                        <span>Regionen vergleichen</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -1535,7 +1625,7 @@ export function MarketView({
 
                 <div className="pt-2.5 pl-0 sm:pt-0 sm:pl-4">
                   <div className="text-[11px] font-medium text-[#98a2b3]">Anzahl Orders</div>
-                  <div className="mt-1 font-mono text-sm font-semibold text-[#c4b5fd] tabular-nums">
+                  <div className="mt-1 font-mono text-sm font-semibold text-[#7dd3fc] tabular-nums">
                     {formatNumber(periodStats.ordersMain)}
                   </div>
                   <div className="mt-0.5 font-mono text-[10px] text-[#667085] tabular-nums">
@@ -1578,6 +1668,14 @@ export function MarketView({
                           </span>
                         </>
                       )}
+                      {showMedian && medianPrice != null && (
+                        <span className="flex items-center gap-1.5 rounded-md border border-[#fbbf24]/30 bg-[#fbbf24]/[0.08] px-2 py-0.5 tabular-nums">
+                          <span className="inline-block h-0.5 w-3 border-t-[1.5px] border-dashed border-[#fbbf24]" />
+                          <span className="text-[#fde68a]">
+                            Median: <strong className="font-semibold text-[#fef3c7]">{formatIsk(medianPrice, true)}</strong>
+                          </span>
+                        </span>
+                      )}
                     </>
                   )}
                 </div>
@@ -1587,7 +1685,7 @@ export function MarketView({
                     <span>Volumen</span>
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="inline-block h-0.5 w-3 bg-[#c4b5fd]" />
+                    <span className="inline-block h-0.5 w-3 bg-[#38bdf8]" />
                     <span>Orders</span>
                   </span>
                 </div>
@@ -1608,7 +1706,7 @@ export function MarketView({
                     <button
                       type="button"
                       onClick={() => void triggerPriceSync([itemDetail.item.typeId])}
-                      className="mt-3 text-[#c4b5fd] underline hover:text-[#ddd6fe]"
+                      className="mt-3 text-[#4ade80] underline hover:text-[#86efac]"
                     >
                       {range === 'live'
                         ? 'Live-Orders jetzt aus ESI abrufen'
@@ -1619,62 +1717,63 @@ export function MarketView({
               ) : (
                 <>
                   {/* Main Price Chart */}
-                  <div className="h-60 w-full">
+                  <div className="h-64 w-full">
                     <ResponsiveContainer width="100%" height="100%">
                       <AreaChart
                         data={chartData}
                         syncId="marketChart"
-                        margin={{ top: 8, right: 56, left: 0, bottom: 0 }}
+                        margin={{ top: 12, right: 72, left: 0, bottom: 0 }}
                       >
                         <defs>
                           <linearGradient id="priceFill" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#93c5fd" stopOpacity={0.22} />
+                            <stop offset="5%" stopColor="#93c5fd" stopOpacity={0.15} />
                             <stop offset="95%" stopColor="#93c5fd" stopOpacity={0} />
                           </linearGradient>
                           <linearGradient id="buyFill" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#fcd34d" stopOpacity={0.18} />
+                            <stop offset="5%" stopColor="#fcd34d" stopOpacity={0.14} />
                             <stop offset="95%" stopColor="#fcd34d" stopOpacity={0} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" vertical={false} />
+                        <CartesianGrid stroke="rgba(255,255,255,0.07)" strokeDasharray="3 3" vertical={false} />
                         <XAxis
                           dataKey="label"
                           tick={false}
                           tickLine={false}
                           height={6}
-                          axisLine={{ stroke: 'rgba(255,255,255,0.07)' }}
+                          axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
                         />
                         <YAxis
-                          stroke="#667085"
-                          tick={{ fontSize: 11, fontFamily: 'IBM Plex Mono' }}
+                          stroke="#98a2b3"
+                          tick={{ fontSize: 11, fontFamily: 'IBM Plex Mono', fill: '#98a2b3' }}
                           tickLine={false}
                           axisLine={false}
-                          domain={yDomain}
+                          domain={yAxisScale.domain}
+                          ticks={yAxisScale.ticks}
                           allowDataOverflow={false}
-                          tickFormatter={(v) => formatIskCompact(Number(v))}
-                          width={74}
+                          tickFormatter={(v) => formatAxisIsk(Number(v))}
+                          width={78}
                         />
                         <Tooltip
-                          cursor={{ stroke: 'rgba(147,197,253,0.35)', strokeDasharray: '3 3' }}
+                          cursor={{ stroke: 'rgba(147,197,253,0.45)', strokeDasharray: '3 3' }}
                           content={({ active, payload }) => {
                             if (!active || !payload || payload.length === 0) return null;
                             const pt = payload[0]?.payload as (typeof chartData)[number] | undefined;
                             if (!pt) return null;
                             return (
-                              <div className="min-w-[220px] rounded-xl border border-white/[0.12] bg-[#10141b]/95 px-3.5 py-2.5 font-mono text-xs shadow-2xl shadow-black/80 backdrop-blur-md tabular-nums">
+                              <div className="min-w-[250px] rounded-xl border border-white/[0.16] bg-[#0b0f17]/95 px-4 py-3 font-mono text-xs shadow-2xl shadow-black/90 backdrop-blur-md tabular-nums">
                                 <div className="border-b border-white/[0.08] pb-1.5 text-[11px] font-medium text-[#98a2b3]">
                                   {pt.fullDate ? pt.fullDate : pt.label}
                                 </div>
-                                <div className="mt-2 space-y-1">
+                                <div className="mt-2 space-y-1.5">
                                   {range === 'live' ? (
                                     <>
-                                      <div className="flex items-center justify-between gap-4">
+                                      <div className="flex items-center justify-between gap-6">
                                         <span className="text-[#98a2b3]">Sell Min</span>
                                         <span className="font-semibold text-[#93c5fd]">
                                           {formatIsk(pt.sellMin, true)}
                                         </span>
                                       </div>
-                                      <div className="flex items-center justify-between gap-4">
+                                      <div className="flex items-center justify-between gap-6">
                                         <span className="text-[#98a2b3]">Buy Max</span>
                                         <span className="font-semibold text-[#fcd34d]">
                                           {formatIsk(pt.buyMax, true)}
@@ -1683,19 +1782,19 @@ export function MarketView({
                                     </>
                                   ) : (
                                     <>
-                                      <div className="flex items-center justify-between gap-4">
+                                      <div className="flex items-center justify-between gap-6">
                                         <span className="text-[#98a2b3]">Durchschnitt</span>
                                         <span className="font-semibold text-[#93c5fd]">
                                           {formatIsk(pt.primary, true)}
                                         </span>
                                       </div>
-                                      <div className="flex items-center justify-between gap-4">
+                                      <div className="flex items-center justify-between gap-6">
                                         <span className="text-[#98a2b3]">Höchster Preis</span>
                                         <span className="text-[#86efac]">
                                           {formatIsk(pt.highest, true)}
                                         </span>
                                       </div>
-                                      <div className="flex items-center justify-between gap-4">
+                                      <div className="flex items-center justify-between gap-6">
                                         <span className="text-[#98a2b3]">Niedrigster Preis</span>
                                         <span className="text-[#fda4af]">
                                           {formatIsk(pt.lowest, true)}
@@ -1703,20 +1802,6 @@ export function MarketView({
                                       </div>
                                     </>
                                   )}
-                                </div>
-                                <div className="mt-2 space-y-1 border-t border-white/[0.08] pt-2">
-                                  <div className="flex items-center justify-between gap-4">
-                                    <span className="text-[#98a2b3]">Volumen</span>
-                                    <span className="text-[#f3f5f8]">
-                                      {formatNumber(pt.volume)} Stk
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-4">
-                                    <span className="text-[#98a2b3]">Orders</span>
-                                    <span className="text-[#c4b5fd]">
-                                      {formatNumber(pt.orderCount)}
-                                    </span>
-                                  </div>
                                 </div>
                               </div>
                             );
@@ -1729,22 +1814,22 @@ export function MarketView({
                               dataKey="sellMin"
                               name="sellMin"
                               stroke="#93c5fd"
-                              strokeWidth={2}
+                              strokeWidth={2.25}
                               fill="url(#priceFill)"
                               connectNulls
-                              dot={{ r: 2.5, fill: '#93c5fd', strokeWidth: 0 }}
-                              activeDot={{ r: 4, fill: '#bfdbfe' }}
+                              dot={{ r: 2.5, fill: '#93c5fd', stroke: '#0a0c10', strokeWidth: 1 }}
+                              activeDot={{ r: 4.5, fill: '#bfdbfe', stroke: '#0a0c10', strokeWidth: 1.5 }}
                             />
                             <Area
                               type="monotone"
                               dataKey="buyMax"
                               name="buyMax"
                               stroke="#fcd34d"
-                              strokeWidth={2}
+                              strokeWidth={2.25}
                               fill="url(#buyFill)"
                               connectNulls
-                              dot={{ r: 2.5, fill: '#fcd34d', strokeWidth: 0 }}
-                              activeDot={{ r: 4, fill: '#fef08a' }}
+                              dot={{ r: 2.5, fill: '#fcd34d', stroke: '#0a0c10', strokeWidth: 1 }}
+                              activeDot={{ r: 4.5, fill: '#fef08a', stroke: '#0a0c10', strokeWidth: 1.5 }}
                             />
                           </>
                         ) : (
@@ -1756,11 +1841,11 @@ export function MarketView({
                                   dataKey="highest"
                                   name="highest"
                                   stroke="#86efac"
-                                  strokeOpacity={0.55}
-                                  strokeWidth={1.25}
+                                  strokeOpacity={0.75}
+                                  strokeWidth={1.35}
                                   strokeDasharray="3 3"
                                   dot={false}
-                                  activeDot={{ r: 3, fill: '#86efac' }}
+                                  activeDot={{ r: 3.5, fill: '#86efac', stroke: '#0a0c10', strokeWidth: 1.5 }}
                                   connectNulls
                                 />
                                 <Line
@@ -1768,11 +1853,11 @@ export function MarketView({
                                   dataKey="lowest"
                                   name="lowest"
                                   stroke="#fda4af"
-                                  strokeOpacity={0.55}
-                                  strokeWidth={1.25}
+                                  strokeOpacity={0.75}
+                                  strokeWidth={1.35}
                                   strokeDasharray="3 3"
                                   dot={false}
-                                  activeDot={{ r: 3, fill: '#fda4af' }}
+                                  activeDot={{ r: 3.5, fill: '#fda4af', stroke: '#0a0c10', strokeWidth: 1.5 }}
                                   connectNulls
                                 />
                               </>
@@ -1781,24 +1866,54 @@ export function MarketView({
                               type="monotone"
                               dataKey="primary"
                               stroke="#93c5fd"
-                              strokeWidth={2}
+                              strokeWidth={2.25}
                               fill="url(#priceFill)"
-                              dot={chartData.length > 60 ? false : { r: 2.5, fill: '#93c5fd', strokeWidth: 0 }}
-                              activeDot={{ r: 4, fill: '#c4b5fd' }}
+                              dot={
+                                chartData.length > 45
+                                  ? false
+                                  : { r: 2.75, fill: '#93c5fd', stroke: '#0a0c10', strokeWidth: 1.25 }
+                              }
+                              activeDot={{ r: 4.5, fill: '#bfdbfe', stroke: '#0a0c10', strokeWidth: 1.5 }}
                             />
                             {showMedian && medianPrice != null && (
                               <ReferenceLine
                                 y={medianPrice}
-                                stroke="#c4b5fd"
-                                strokeDasharray="4 4"
-                                strokeWidth={1.5}
-                                strokeOpacity={0.95}
-                                label={{
-                                  value: `Median: ${formatIsk(medianPrice, true)}`,
-                                  position: 'insideTopRight',
-                                  fill: '#ddd6fe',
-                                  fontSize: 11,
-                                  fontFamily: 'IBM Plex Mono',
+                                stroke="#fbbf24"
+                                strokeDasharray="5 4"
+                                strokeWidth={1.6}
+                                strokeOpacity={0.92}
+                                label={(props: { viewBox?: { x?: number; y?: number; width?: number } }) => {
+                                  const vb = props.viewBox;
+                                  if (!vb || vb.x == null || vb.y == null || vb.width == null) return null;
+                                  const tagX = vb.x + vb.width + 6;
+                                  const tagY = vb.y - 10;
+                                  const compactLabel = formatAxisIsk(medianPrice);
+                                  return (
+                                    <g>
+                                      <rect
+                                        x={tagX}
+                                        y={tagY}
+                                        width={62}
+                                        height={20}
+                                        rx={5}
+                                        fill="#17140b"
+                                        stroke="#fbbf24"
+                                        strokeOpacity={0.65}
+                                        strokeWidth={1}
+                                      />
+                                      <text
+                                        x={tagX + 31}
+                                        y={tagY + 13.5}
+                                        textAnchor="middle"
+                                        fill="#fde68a"
+                                        fontSize={10}
+                                        fontWeight={600}
+                                        fontFamily="IBM Plex Mono, monospace"
+                                      >
+                                        {compactLabel}
+                                      </text>
+                                    </g>
+                                  );
                                 }}
                               />
                             )}
@@ -1814,38 +1929,38 @@ export function MarketView({
                       <ComposedChart
                         data={chartData}
                         syncId="marketChart"
-                        margin={{ top: 4, right: 12, left: 0, bottom: 0 }}
+                        margin={{ top: 4, right: 24, left: 0, bottom: 0 }}
                       >
-                        <CartesianGrid stroke="rgba(255,255,255,0.04)" strokeDasharray="3 3" vertical={false} />
+                        <CartesianGrid stroke="rgba(255,255,255,0.05)" strokeDasharray="3 3" vertical={false} />
                         <XAxis
                           dataKey="label"
-                          stroke="#667085"
-                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono' }}
+                          stroke="#98a2b3"
+                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono', fill: '#98a2b3' }}
                           tickLine={false}
                           minTickGap={28}
-                          axisLine={{ stroke: 'rgba(255,255,255,0.06)' }}
+                          axisLine={{ stroke: 'rgba(255,255,255,0.08)' }}
                           height={20}
                         />
                         <YAxis
                           yAxisId="vol"
-                          stroke="#667085"
-                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono' }}
+                          stroke="#98a2b3"
+                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono', fill: '#98a2b3' }}
                           tickLine={false}
                           axisLine={false}
                           tickCount={3}
                           tickFormatter={(v) => formatCountCompact(Number(v))}
-                          width={74}
+                          width={78}
                         />
                         <YAxis
                           yAxisId="orders"
                           orientation="right"
                           stroke="#667085"
-                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono', fill: '#a78bfa' }}
+                          tick={{ fontSize: 10, fontFamily: 'IBM Plex Mono', fill: '#38bdf8' }}
                           tickLine={false}
                           axisLine={false}
                           tickCount={3}
                           tickFormatter={(v) => formatCountCompact(Number(v))}
-                          width={44}
+                          width={48}
                         />
                         <Tooltip
                           cursor={{ fill: 'rgba(255,255,255,0.04)' }}
@@ -1864,7 +1979,7 @@ export function MarketView({
                                 </div>
                                 <div className="flex items-center justify-between gap-4">
                                   <span className="text-[#98a2b3]">Orders</span>
-                                  <span className="text-[#c4b5fd]">{formatNumber(pt.orderCount)}</span>
+                                  <span className="text-[#7dd3fc]">{formatNumber(pt.orderCount)}</span>
                                 </div>
                               </div>
                             );
@@ -1882,10 +1997,10 @@ export function MarketView({
                           yAxisId="orders"
                           type="monotone"
                           dataKey="orderCount"
-                          stroke="#c4b5fd"
+                          stroke="#38bdf8"
                           strokeWidth={1.5}
                           dot={false}
-                          activeDot={{ r: 3, fill: '#c4b5fd' }}
+                          activeDot={{ r: 3, fill: '#7dd3fc' }}
                         />
                       </ComposedChart>
                     </ResponsiveContainer>
@@ -1898,6 +2013,19 @@ export function MarketView({
               Hinweis: Die Tageshistorie (bis zu 500 Tage) ist laut EVE-ESI nur regionsweit verfügbar; die Exclude-Filter (Nullsec/Lowsec/Highsec/NPC/Player) greifen auf die gespeicherten Live-Orders & Tages-Snapshots.
             </p>
           </section>
+
+          {/* Toggleable Liquidity & Market Depth Card */}
+          {showLiquidity && itemDetail && (
+            <MarketLiquidityCard
+              itemDetail={itemDetail}
+              days={liquidityDays}
+              onChangeDays={setLiquidityDays}
+              band={liquidityBand}
+              onChangeBand={setLiquidityBand}
+              syncRunning={syncStatus.running}
+              onFetchMissing={(opts) => void triggerPriceSync([itemDetail.item.typeId], opts)}
+            />
+          )}
 
           {/* Top 25 Sell & Buy Orders (shown in Tag / Live view) */}
           {range === 'live' && itemDetail && (() => {
@@ -2077,7 +2205,7 @@ export function MarketView({
                             recordRecentItems([item.typeId]);
                           }}
                           className={`cursor-pointer border-b border-white/[0.05] transition-colors duration-100 last:border-b-0 ${
-                            isFocused ? 'bg-white/[0.06]' : 'hover:bg-white/[0.03]'
+                            isFocused ? 'bg-[#065f46]/28' : 'hover:bg-white/[0.03]'
                           }`}
                         >
                           <td className="px-4 py-2 font-medium text-[#f3f5f8] whitespace-nowrap">
@@ -2122,7 +2250,7 @@ export function MarketView({
                           >
                             {formatIsk(item.buyMax, true)}
                           </td>
-                          <td className={`px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap ${isLive ? 'text-[#c4b5fd]/90' : 'text-[#98a2b3]'}`}>
+                          <td className={`px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap ${isLive ? 'text-[#7dd3fc]/90' : 'text-[#98a2b3]'}`}>
                             {formatIsk(item.avg5d, true)}
                           </td>
                           <td className="px-3 py-2 text-right font-mono text-[#98a2b3] tabular-nums whitespace-nowrap">
@@ -2148,7 +2276,7 @@ export function MarketView({
                                   ? 'Live-Orders abrufen (5-Min.-Hinweis)'
                                   : 'Preishistorie abrufen (1×-täglich-Hinweis)'
                               }
-                              className="rounded-md border border-white/[0.08] bg-[#171b22] px-2 py-1 font-mono text-[10px] text-[#98a2b3] transition-colors hover:border-[#c4b5fd]/60 hover:text-[#c4b5fd] disabled:opacity-40"
+                              className="rounded-md border border-white/[0.08] bg-[#171b22] px-2 py-1 font-mono text-[10px] text-[#98a2b3] transition-colors hover:border-[#4ade80]/55 hover:bg-[#065f46]/45 hover:text-[#dcfce7] disabled:opacity-40"
                             >
                               {range === 'live' ? 'Live' : 'Historie'}
                             </button>

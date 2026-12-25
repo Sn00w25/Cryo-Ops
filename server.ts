@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
-import type { ExcludeFlags, ServerEvent } from './shared/types.ts';
+import type {
+  ExcludeFlags,
+  RouteFlag,
+  ScannerBandKey,
+  ScannerDays,
+  ScannerFeeConfig,
+  ServerEvent,
+} from './shared/types.ts';
 import {
   DEFAULT_EXCLUDE_FLAGS,
   IMPORTED_LOGS_DIR,
@@ -16,10 +23,15 @@ import {
   getMarketItemById,
   getRegionPriceQuotes,
   getRegions,
+  getScannerCandidateTypeIds,
+  getScannerRegionScans,
   getSessionDetail,
   getSettings,
   listMarketGroups,
   listSessions,
+  runArbitrageScanQuery,
+  runLiquidityScanQuery,
+  runShortageScanQuery,
   searchMarketItems,
   setUpdateToken,
   updateSession,
@@ -35,15 +47,21 @@ import {
   normalizeGithubRepo,
 } from './server/updater.ts';
 import {
+  abortActiveScanner,
   abortActiveSync,
   compareItemAcrossRegions,
   estimatePriceSync,
+  getEsiBudgetStatus,
   getEsiStats,
+  getScannerJobStatus,
   getSyncStatus,
   loadMarketGroupDetails,
   resolveOrderStations,
+  resolveScannerArbitrageMetadata,
   resolveSessionEntities,
   runPriceSync,
+  runRegionBulkOrderScan,
+  runScannerHistorySync,
   searchItemsViaEsiFallback,
   setEsiEmitter,
   syncAllRegions,
@@ -110,6 +128,7 @@ async function startServer(): Promise<void> {
     res.flushHeaders?.();
     res.write(`data: ${JSON.stringify({ type: 'watcher_update', status: getWatcherStatus() })}\n\n`);
     res.write(`data: ${JSON.stringify({ type: 'sync_progress', status: getSyncStatus() })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'scanner_progress', status: getScannerJobStatus() })}\n\n`);
     sseClients.add(res);
     req.on('close', () => {
       sseClients.delete(res);
@@ -196,6 +215,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
     setTimeout(() => {
       abortActiveSync();
+      abortActiveScanner();
       for (const client of sseClients) {
         try {
           client.end();
@@ -523,6 +543,7 @@ async function startServer(): Promise<void> {
       topSellOrders: snap.topSellOrders,
       topBuyOrders: snap.topBuyOrders,
       filteredSummary: snap.latestSummary,
+      marketDepth: snap.marketDepth,
     });
   });
 
@@ -563,6 +584,288 @@ async function startServer(): Promise<void> {
   app.post('/api/market/sync/abort', (_req, res) => {
     abortActiveSync();
     res.json({ ok: true, status: getSyncStatus() });
+  });
+
+  // ============================================================================
+  // Market Scanner Endpoints (Liquidity, Shortage, Arbitrage + Ticket Budget)
+  // ============================================================================
+
+  const parseFees = (body: Record<string, unknown>): ScannerFeeConfig => {
+    const rawTax = Number(body.salesTaxPct);
+    const rawBroker = Number(body.brokerFeePct);
+    return {
+      salesTaxPct: Number.isFinite(rawTax) ? Math.max(0, Math.min(25, rawTax)) : 4.5,
+      brokerFeePct: Number.isFinite(rawBroker) ? Math.max(0, Math.min(25, rawBroker)) : 3.0,
+    };
+  };
+
+  const parseExcludeFromBody = (body: Record<string, unknown>): ExcludeFlags => {
+    if (body.excludeFlags && typeof body.excludeFlags === 'object') {
+      const f = body.excludeFlags as Record<string, unknown>;
+      return {
+        ...DEFAULT_EXCLUDE_FLAGS,
+        nullsec: Boolean(f.nullsec),
+        lowsec: Boolean(f.lowsec),
+        highsec: Boolean(f.highsec),
+        npcStations: Boolean(f.npcStations),
+        playerStations: Boolean(f.playerStations),
+      };
+    }
+    return getSettings().excludeFlags;
+  };
+
+  app.get('/api/scanner/status', (_req, res) => {
+    res.json({
+      job: getScannerJobStatus(),
+      budget: getEsiBudgetStatus(),
+      regionScans: getScannerRegionScans(),
+    });
+  });
+
+  app.post('/api/scanner/bulk-orders', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawIds = Array.isArray(body.regionIds) ? body.regionIds : [];
+    const regionIds = rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const force = body.force === true;
+    if (regionIds.length === 0) {
+      res.status(400).json({ error: 'Bitte mindestens eine Region auswählen.' });
+      return;
+    }
+    if (getScannerJobStatus().running) {
+      res.status(409).json({ error: 'Es läuft bereits ein Scanner-Abruf.' });
+      return;
+    }
+    runRegionBulkOrderScan(regionIds, force).catch(() => {});
+    res.status(202).json({ job: getScannerJobStatus(), budget: getEsiBudgetStatus() });
+  });
+
+  app.post('/api/scanner/history-sync', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
+    const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+    const limit = Number.isFinite(Number(body.limit)) ? Math.max(5, Math.min(200, Number(body.limit))) : 60;
+    const explicitIds = Array.isArray(body.typeIds)
+      ? body.typeIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+
+    if (getScannerJobStatus().running) {
+      res.status(409).json({ error: 'Es läuft bereits ein Scanner-Abruf.' });
+      return;
+    }
+
+    const typeIds =
+      explicitIds.length > 0
+        ? explicitIds.slice(0, 200)
+        : getScannerCandidateTypeIds({ regionId, groupId, limit });
+
+    if (typeIds.length === 0) {
+      res.status(400).json({
+        error:
+          'Keine Kandidaten-Items gefunden. Bitte zuerst einen regionalen Bulk-Order-Scan starten oder eine Marktgruppe wählen.',
+      });
+      return;
+    }
+
+    runScannerHistorySync({ regionId, typeIds }).catch(() => {});
+    res.status(202).json({
+      count: typeIds.length,
+      job: getScannerJobStatus(),
+      budget: getEsiBudgetStatus(),
+    });
+  });
+
+  app.post('/api/scanner/abort', (_req, res) => {
+    abortActiveScanner();
+    res.json({ ok: true, job: getScannerJobStatus() });
+  });
+
+  app.post('/api/scanner/liquidity', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
+      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const days: ScannerDays = Number(body.days) === 14 ? 14 : 7;
+      const bandRaw = String(body.band ?? 'pct5');
+      const band: ScannerBandKey =
+        bandRaw === 'pct2' || bandRaw === 'pct5' || bandRaw === 'pct10' || bandRaw === 'all'
+          ? bandRaw
+          : 'pct5';
+      const fees = parseFees(body);
+      const excludeFlags = parseExcludeFromBody(body);
+      const minDailyIsk = Number.isFinite(Number(body.minDailyIsk)) ? Math.max(0, Number(body.minDailyIsk)) : 0;
+      const minNetMarginPct = Number.isFinite(Number(body.minNetMarginPct)) ? Number(body.minNetMarginPct) : -100;
+      const maxTurnoverDays =
+        body.maxTurnoverDays != null && body.maxTurnoverDays !== '' && Number.isFinite(Number(body.maxTurnoverDays))
+          ? Math.max(0, Number(body.maxTurnoverDays))
+          : null;
+      const minDailyVolume = Number.isFinite(Number(body.minDailyVolume)) ? Math.max(0, Number(body.minDailyVolume)) : 0;
+      const limit = Number.isFinite(Number(body.limit)) ? Number(body.limit) : 150;
+
+      const out = runLiquidityScanQuery({
+        regionId,
+        groupId,
+        days,
+        band,
+        fees,
+        excludeFlags,
+        minDailyIsk,
+        minNetMarginPct,
+        maxTurnoverDays,
+        minDailyVolume,
+        limit,
+      });
+      res.json({ ...out, budget: getEsiBudgetStatus() });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/scanner/shortage', (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const regionId = Number(body.regionId ?? getSettings().defaultRegionId);
+      const refRegionId =
+        body.refRegionId != null && body.refRegionId !== '' && Number.isFinite(Number(body.refRegionId))
+          ? Number(body.refRegionId)
+          : null;
+      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const days: ScannerDays = Number(body.days) === 14 ? 14 : 7;
+      const bandRaw = String(body.band ?? 'pct5');
+      const band: ScannerBandKey =
+        bandRaw === 'pct2' || bandRaw === 'pct5' || bandRaw === 'pct10' || bandRaw === 'all'
+          ? bandRaw
+          : 'pct5';
+      const fees = parseFees(body);
+      const excludeFlags = parseExcludeFromBody(body);
+      const maxTurnoverDays = Number.isFinite(Number(body.maxTurnoverDays))
+        ? Math.max(0, Number(body.maxTurnoverDays))
+        : 1.5;
+      const includeStockouts = body.includeStockouts !== false;
+      const minDailyVolume = Number.isFinite(Number(body.minDailyVolume)) ? Math.max(0, Number(body.minDailyVolume)) : 5;
+      const minDailyIsk = Number.isFinite(Number(body.minDailyIsk)) ? Math.max(0, Number(body.minDailyIsk)) : 0;
+      const minPricePremiumPct = Number.isFinite(Number(body.minPricePremiumPct))
+        ? Number(body.minPricePremiumPct)
+        : 0;
+      const limit = Number.isFinite(Number(body.limit)) ? Number(body.limit) : 150;
+
+      const out = runShortageScanQuery({
+        regionId,
+        refRegionId,
+        groupId,
+        days,
+        band,
+        fees,
+        excludeFlags,
+        maxTurnoverDays,
+        includeStockouts,
+        minDailyVolume,
+        minDailyIsk,
+        minPricePremiumPct,
+        limit,
+      });
+      res.json({ ...out, budget: getEsiBudgetStatus() });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/scanner/arbitrage', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const mode = body.mode === 'listing' ? 'listing' : 'instant';
+      const scopeRaw = String(body.scope ?? 'all_scanned');
+      const scope: 'all_scanned' | 'region_pair' | 'intra_region' =
+        scopeRaw === 'region_pair' || scopeRaw === 'intra_region' ? scopeRaw : 'all_scanned';
+      const buyRegionId =
+        body.buyRegionId != null && body.buyRegionId !== '' && Number.isFinite(Number(body.buyRegionId))
+          ? Number(body.buyRegionId)
+          : null;
+      const sellRegionId =
+        body.sellRegionId != null && body.sellRegionId !== '' && Number.isFinite(Number(body.sellRegionId))
+          ? Number(body.sellRegionId)
+          : null;
+      const groupId = body.groupId != null && body.groupId !== '' ? Number(body.groupId) : null;
+      const fees = parseFees(body);
+      const excludeFlags = parseExcludeFromBody(body);
+      const routeFlag: RouteFlag = body.routeFlag === 'shortest' ? 'shortest' : 'secure';
+      const maxJumps =
+        body.maxJumps != null && body.maxJumps !== '' && Number.isFinite(Number(body.maxJumps))
+          ? Math.max(0, Math.floor(Number(body.maxJumps)))
+          : null;
+      const minNetProfitIsk = Number.isFinite(Number(body.minNetProfitIsk))
+        ? Math.max(0, Number(body.minNetProfitIsk))
+        : 100_000;
+      const minNetMarginPct = Number.isFinite(Number(body.minNetMarginPct))
+        ? Number(body.minNetMarginPct)
+        : 3;
+      const limit = Number.isFinite(Number(body.limit)) ? Number(body.limit) : 150;
+      const resolveRoutes = body.resolveRoutes !== false;
+
+      let out = runArbitrageScanQuery({
+        mode,
+        scope,
+        buyRegionId,
+        sellRegionId,
+        groupId,
+        fees,
+        excludeFlags,
+        routeFlag,
+        maxJumps,
+        minNetProfitIsk,
+        minNetMarginPct,
+        limit,
+      });
+
+      let routesResolved = 0;
+      let namesResolved = 0;
+
+      if (
+        resolveRoutes &&
+        (out.uncachedRoutePairs.length > 0 ||
+          out.uncachedStationIds.length > 0 ||
+          out.uncachedTypeIds.length > 0)
+      ) {
+        const metaRes = await resolveScannerArbitrageMetadata({
+          routePairs: out.uncachedRoutePairs,
+          stationIds: out.uncachedStationIds,
+          typeIds: out.uncachedTypeIds,
+          routeFlag,
+          maxRoutes: 25,
+        });
+        routesResolved = metaRes.routesResolved;
+        namesResolved = metaRes.namesResolved;
+
+        if (routesResolved > 0 || namesResolved > 0) {
+          out = runArbitrageScanQuery({
+            mode,
+            scope,
+            buyRegionId,
+            sellRegionId,
+            groupId,
+            fees,
+            excludeFlags,
+            routeFlag,
+            maxJumps,
+            minNetProfitIsk,
+            minNetMarginPct,
+            limit,
+          });
+        }
+      }
+
+      // If maxJumps is set, drop any still-unresolved unknown-jump rows only if user asked strict?
+      // Better: keep them clearly marked as "—" or filter out known > maxJumps (already done in query).
+      res.json({
+        results: out.results,
+        scannedRegionIds: out.scannedRegionIds,
+        remainingUncachedRoutes: out.uncachedRoutePairs.length,
+        routesResolved,
+        namesResolved,
+        budget: getEsiBudgetStatus(),
+      });
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Also expose archived logs directory info cleanly

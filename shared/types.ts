@@ -192,6 +192,24 @@ export interface OrderBookEntry {
   isBuy: boolean;
 }
 
+export interface MarketDepthBand {
+  sellVolume: number;
+  sellOrderCount: number;
+  buyVolume: number;
+  buyOrderCount: number;
+}
+
+export interface MarketDepthSummary {
+  sellMin: number | null;
+  buyMax: number | null;
+  bands: {
+    pct2: MarketDepthBand;
+    pct5: MarketDepthBand;
+    pct10: MarketDepthBand;
+    all: MarketDepthBand;
+  };
+}
+
 export interface MarketItemDetail {
   item: MarketItem;
   regionId: number;
@@ -207,6 +225,7 @@ export interface MarketItemDetail {
     totalCount: number;
     lastFetchedAt: string | null;
   };
+  marketDepth?: MarketDepthSummary;
 }
 
 export interface SyncEstimate {
@@ -250,9 +269,148 @@ export interface EsiStats {
   lastGroupSync: string | null;
 }
 
+export type RouteFlag = 'secure' | 'shortest';
+export type ScannerBandKey = 'pct2' | 'pct5' | 'pct10' | 'all';
+export type ScannerDays = 7 | 14;
+
+export interface ScannerFeeConfig {
+  salesTaxPct: number;
+  brokerFeePct: number;
+}
+
+export interface EsiBudgetStatus {
+  windowSeconds: number;
+  totalLimitPerMin: number;
+  manualReservedPerMin: number;
+  manualMinSingleItemOps: number;
+  scannerCapPerMin: number;
+  manualUsedLastMin: number;
+  scannerUsedLastMin: number;
+  manualAvailableNow: number;
+  scannerAvailableNow: number;
+  historyLimitPerMin: number;
+  historyUsedLastMin: number;
+  errorLimitRemain: number | null;
+  errorLimitReset: number | null;
+  scannerPausedByErrorLimit: boolean;
+}
+
+export interface ScannerRegionScanInfo {
+  regionId: number;
+  regionName: string;
+  hubName?: string;
+  isHub?: boolean;
+  scannedAt: string | null;
+  orderCount: number;
+  itemCount: number;
+  pages: number;
+  fresh: boolean;
+}
+
+export interface ScannerJobStatus {
+  running: boolean;
+  kind: 'idle' | 'bulk_orders' | 'history_sync' | 'routes';
+  label: string;
+  total: number;
+  completed: number;
+  failed: number;
+  currentDetail: string;
+  lastError: string | null;
+  finishedAt: string | null;
+  budget: EsiBudgetStatus;
+}
+
+export interface LiquidityScanResult {
+  typeId: number;
+  itemName: string;
+  groupName?: string;
+  regionId: number;
+  regionName: string;
+  sellMin: number | null;
+  buyMax: number | null;
+  grossSpreadPct: number | null;
+  netMarginPct: number | null;
+  netProfitPerUnit: number | null;
+  dailyVolume: number;
+  dailyIskVolume: number;
+  avgPrice: number;
+  activeDays: number;
+  bandSellVolume: number;
+  bandBuyVolume: number;
+  bandSellOrders: number;
+  bandBuyOrders: number;
+  sellLiquidity: number | null;
+  buyLiquidity: number | null;
+  sellTurnoverDays: number | null;
+  buyTurnoverDays: number | null;
+  source: 'bulk' | 'snapshot';
+  scannedAt: string | null;
+}
+
+export interface ShortageScanResult {
+  typeId: number;
+  itemName: string;
+  groupName?: string;
+  regionId: number;
+  regionName: string;
+  sellMin: number | null;
+  buyMax: number | null;
+  medianPrice: number | null;
+  pricePremiumPct: number | null;
+  dailyVolume: number;
+  dailyIskVolume: number;
+  bandSellVolume: number;
+  totalSellVolume: number;
+  sellOrderCount: number;
+  sellTurnoverDays: number | null;
+  stockout: boolean;
+  refRegionId: number | null;
+  refRegionName: string | null;
+  refSellMin: number | null;
+  importNetMarginPct: number | null;
+  importNetProfitPerUnit: number | null;
+  shortageReason: 'stockout' | 'low_supply' | 'price_spike';
+  source: 'bulk' | 'snapshot';
+}
+
+export interface ArbitrageScanResult {
+  id: string;
+  typeId: number;
+  itemName: string;
+  groupName?: string;
+  mode: 'instant' | 'listing';
+  buyRegionId: number;
+  buyRegionName: string;
+  buyLocationId: number;
+  buyStationName: string;
+  buySystemId: number;
+  buySecurity: number | null;
+  buyPrice: number;
+  buyAvailableQty: number;
+  sellRegionId: number;
+  sellRegionName: string;
+  sellLocationId: number;
+  sellStationName: string;
+  sellSystemId: number;
+  sellSecurity: number | null;
+  sellPrice: number;
+  sellDemandQty: number;
+  tradableQty: number;
+  grossMarginPct: number;
+  netMarginPct: number;
+  netProfitPerUnit: number;
+  totalNetProfit: number;
+  totalCapital: number;
+  jumps: number | null;
+  routeFlag: RouteFlag;
+  sameRegion: boolean;
+  dailyVolumeDest: number | null;
+}
+
 export type ServerEvent =
   | { type: 'watcher_update'; status: WatcherStatus }
   | { type: 'log_imported'; sessionId: string; fileName: string; storedPath: string; added: number; duplicates: number }
   | { type: 'sessions_changed' }
   | { type: 'sync_progress'; status: SyncJobStatus }
+  | { type: 'scanner_progress'; status: ScannerJobStatus }
   | { type: 'toast'; level: 'info' | 'success' | 'warn' | 'error'; message: string };

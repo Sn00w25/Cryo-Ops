@@ -1,28 +1,36 @@
 import {
   MARKET_HISTORY_TTL_MS,
   MARKET_ORDERS_TTL_MS,
+  type EsiBudgetStatus,
   type PriceHistoryPoint,
   type RegionInfo,
   type RegionPriceQuote,
+  type RouteFlag,
+  type ScannerJobStatus,
   type ServerEvent,
   type SyncEstimate,
   type SyncJobStatus,
 } from '../shared/types.ts';
 import {
+  getCachedRouteJumps,
   getCachedStationNames,
   getCachedSystemSecurity,
   getCompressedItemName,
   getDb,
   getDbMarketStats,
   getHistoryCoverage,
+  getRegions,
+  getScannerRegionScans,
   getSyncCacheTimestamp,
   saveOrderSnapshot,
   savePriceHistory,
+  saveRegionBulkOrders,
   setSyncCacheTimestamp,
   upsertCharacterIds,
   upsertItemTypes,
   upsertMarketGroups,
   upsertRegions,
+  upsertRouteJumps,
   upsertStationNames,
   upsertSystemSecurity,
 } from './db.ts';
@@ -31,6 +39,144 @@ const ESI_BASE = 'https://esi.evetech.net/latest';
 const USER_AGENT = 'EVE-Fleet-Loot-Dashboard/1.0 (local-desktop-tool)';
 const PLAYER_STRUCTURE_THRESHOLD = 1_000_000_000_000;
 const CONCURRENCY = 4;
+
+// Centralized ESI Request Ticket Budget (60s sliding window)
+// Strictly reserves >= 20 tickets/min exclusively for manual requests
+// (= guaranteed >= 10 manual single-item refreshes/min even with Orders + History = 2 req/item).
+const TICKET_WINDOW_MS = 60_000;
+const TOTAL_GENERAL_LIMIT_PER_MIN = 150;
+const MANUAL_RESERVED_PER_MIN = 20;
+const MANUAL_MIN_SINGLE_ITEM_OPS = 10;
+const SCANNER_CAP_PER_MIN = TOTAL_GENERAL_LIMIT_PER_MIN - MANUAL_RESERVED_PER_MIN; // 130/min
+const HISTORY_TOTAL_LIMIT_PER_MIN = 100;
+const MANUAL_HISTORY_RESERVED_PER_MIN = 12;
+const SCANNER_HISTORY_CAP_PER_MIN = HISTORY_TOTAL_LIMIT_PER_MIN - MANUAL_HISTORY_RESERVED_PER_MIN; // 88/min
+const SCANNER_ERROR_LIMIT_FLOOR = 25;
+
+type EsiPriority = 'manual' | 'scanner';
+type EsiRequestKind = 'general' | 'history';
+
+const manualTicketTimestamps: number[] = [];
+const scannerTicketTimestamps: number[] = [];
+const manualHistoryTimestamps: number[] = [];
+const scannerHistoryTimestamps: number[] = [];
+
+function pruneTicketWindow(now = Date.now()): void {
+  const cutoff = now - TICKET_WINDOW_MS;
+  while (manualTicketTimestamps.length > 0 && manualTicketTimestamps[0] <= cutoff) {
+    manualTicketTimestamps.shift();
+  }
+  while (scannerTicketTimestamps.length > 0 && scannerTicketTimestamps[0] <= cutoff) {
+    scannerTicketTimestamps.shift();
+  }
+  while (manualHistoryTimestamps.length > 0 && manualHistoryTimestamps[0] <= cutoff) {
+    manualHistoryTimestamps.shift();
+  }
+  while (scannerHistoryTimestamps.length > 0 && scannerHistoryTimestamps[0] <= cutoff) {
+    scannerHistoryTimestamps.shift();
+  }
+}
+
+export function getEsiBudgetStatus(): EsiBudgetStatus {
+  pruneTicketWindow();
+  const manualUsed = manualTicketTimestamps.length;
+  const scannerUsed = scannerTicketTimestamps.length;
+  const totalUsed = manualUsed + scannerUsed;
+  const historyUsed = manualHistoryTimestamps.length + scannerHistoryTimestamps.length;
+  const scannerPausedByErrorLimit =
+    errorLimitRemain !== null && errorLimitRemain < SCANNER_ERROR_LIMIT_FLOOR;
+
+  const manualAvailableNow = Math.max(0, TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed);
+  const scannerByCap = Math.max(0, SCANNER_CAP_PER_MIN - scannerUsed);
+  const scannerByTotal = Math.max(
+    0,
+    TOTAL_GENERAL_LIMIT_PER_MIN - totalUsed - Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed),
+  );
+  const scannerAvailableNow = scannerPausedByErrorLimit ? 0 : Math.min(scannerByCap, scannerByTotal);
+
+  return {
+    windowSeconds: TICKET_WINDOW_MS / 1000,
+    totalLimitPerMin: TOTAL_GENERAL_LIMIT_PER_MIN,
+    manualReservedPerMin: MANUAL_RESERVED_PER_MIN,
+    manualMinSingleItemOps: MANUAL_MIN_SINGLE_ITEM_OPS,
+    scannerCapPerMin: SCANNER_CAP_PER_MIN,
+    manualUsedLastMin: manualUsed,
+    scannerUsedLastMin: scannerUsed,
+    manualAvailableNow,
+    scannerAvailableNow,
+    historyLimitPerMin: HISTORY_TOTAL_LIMIT_PER_MIN,
+    historyUsedLastMin: historyUsed,
+    errorLimitRemain,
+    errorLimitReset,
+    scannerPausedByErrorLimit,
+  };
+}
+
+async function acquireEsiTicket(
+  priority: EsiPriority,
+  kind: EsiRequestKind,
+  signal?: AbortSignal,
+): Promise<void> {
+  while (true) {
+    if (signal?.aborted) throw new Error('Abgebrochen');
+    const now = Date.now();
+    pruneTicketWindow(now);
+
+    if (priority === 'manual') {
+      // Manual lane has reserved headroom; only wait if extreme manual burst hits total ceiling
+      const totalUsed = manualTicketTimestamps.length + scannerTicketTimestamps.length;
+      const historyUsed = manualHistoryTimestamps.length + scannerHistoryTimestamps.length;
+      const canGeneral = totalUsed < TOTAL_GENERAL_LIMIT_PER_MIN;
+      const canHistory = kind !== 'history' || historyUsed < HISTORY_TOTAL_LIMIT_PER_MIN;
+      if (canGeneral && canHistory) {
+        manualTicketTimestamps.push(now);
+        if (kind === 'history') manualHistoryTimestamps.push(now);
+        return;
+      }
+      await sleep(350, signal);
+      continue;
+    }
+
+    // Scanner lane: strictly respects error-limit floor AND manual reservation
+    if (errorLimitRemain !== null && errorLimitRemain < SCANNER_ERROR_LIMIT_FLOOR) {
+      const waitSec = Math.min(Math.max(errorLimitReset ?? 5, 2), 30);
+      await sleep(waitSec * 1000, signal);
+      continue;
+    }
+
+    const manualUsed = manualTicketTimestamps.length;
+    const scannerUsed = scannerTicketTimestamps.length;
+    const totalUsed = manualUsed + scannerUsed;
+    const remainingManualReserve = Math.max(0, MANUAL_RESERVED_PER_MIN - manualUsed);
+
+    const canGeneral =
+      scannerUsed < SCANNER_CAP_PER_MIN &&
+      totalUsed + remainingManualReserve < TOTAL_GENERAL_LIMIT_PER_MIN;
+
+    const historyManualUsed = manualHistoryTimestamps.length;
+    const historyScannerUsed = scannerHistoryTimestamps.length;
+    const historyTotalUsed = historyManualUsed + historyScannerUsed;
+    const remainingHistoryReserve = Math.max(0, MANUAL_HISTORY_RESERVED_PER_MIN - historyManualUsed);
+    const canHistory =
+      kind !== 'history' ||
+      (historyScannerUsed < SCANNER_HISTORY_CAP_PER_MIN &&
+        historyTotalUsed + remainingHistoryReserve < HISTORY_TOTAL_LIMIT_PER_MIN);
+
+    if (canGeneral && canHistory) {
+      scannerTicketTimestamps.push(now);
+      if (kind === 'history') scannerHistoryTimestamps.push(now);
+      return;
+    }
+
+    // Wait until oldest blocking ticket leaves the 60s window (capped at 1.5s per tick for responsive abort)
+    const oldest =
+      kind === 'history' && !canHistory
+        ? scannerHistoryTimestamps[0] ?? now
+        : scannerTicketTimestamps[0] ?? now;
+    const waitMs = Math.max(250, Math.min(1500, oldest + TICKET_WINDOW_MS - now + 50));
+    await sleep(waitMs, signal);
+  }
+}
 
 type EventEmitter = (ev: ServerEvent) => void;
 let emitEvent: EventEmitter = () => {};
@@ -98,10 +244,24 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function esiFetch(
   pathWithQuery: string,
-  options?: { method?: string; body?: unknown; signal?: AbortSignal },
+  options?: {
+    method?: string;
+    body?: unknown;
+    signal?: AbortSignal;
+    priority?: EsiPriority;
+    kind?: EsiRequestKind;
+  },
 ): Promise<{ status: number; data: unknown; headers: Headers }> {
+  const priority: EsiPriority = options?.priority ?? 'manual';
+  const kind: EsiRequestKind =
+    options?.kind ?? (pathWithQuery.includes('/history/') ? 'history' : 'general');
+
+  // Acquire a rate-limit ticket (reserves >= 20/min for manual requests)
+  await acquireEsiTicket(priority, kind, options?.signal);
+
   // Respect ESI error limit proactively
-  if (errorLimitRemain !== null && errorLimitRemain < 15 && errorLimitReset && errorLimitReset > 0) {
+  const errorFloor = priority === 'scanner' ? SCANNER_ERROR_LIMIT_FLOOR : 10;
+  if (errorLimitRemain !== null && errorLimitRemain < errorFloor && errorLimitReset && errorLimitReset > 0) {
     const waitMs = Math.min(errorLimitReset, 60) * 1000;
     await sleep(waitMs, options?.signal);
   }
@@ -140,7 +300,11 @@ async function esiFetch(
   return { status: res.status, data, headers: res.headers };
 }
 
-async function resolveUniverseNames(ids: number[], signal?: AbortSignal): Promise<Map<number, string>> {
+async function resolveUniverseNames(
+  ids: number[],
+  signal?: AbortSignal,
+  priority: EsiPriority = 'manual',
+): Promise<Map<number, string>> {
   const unique = Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)));
   const result = new Map<number, string>();
   for (let i = 0; i < unique.length; i += 500) {
@@ -149,6 +313,7 @@ async function resolveUniverseNames(ids: number[], signal?: AbortSignal): Promis
       method: 'POST',
       body: chunk,
       signal,
+      priority,
     });
     if (Array.isArray(data)) {
       for (const row of data as Array<{ id: number; name: string }>) {
@@ -521,7 +686,11 @@ export function estimatePriceSync(params: {
   };
 }
 
-async function resolveSystemSecurityBatch(systemIds: number[], signal?: AbortSignal): Promise<Map<number, number>> {
+async function resolveSystemSecurityBatch(
+  systemIds: number[],
+  signal?: AbortSignal,
+  priority: EsiPriority = 'manual',
+): Promise<Map<number, number>> {
   const map = new Map<number, number>();
   const missing: number[] = [];
   for (const sid of new Set(systemIds)) {
@@ -539,7 +708,7 @@ async function resolveSystemSecurityBatch(systemIds: number[], signal?: AbortSig
     while (idx < missing.length && !signal?.aborted) {
       const sid = missing[idx++];
       try {
-        const { data } = await esiFetch(`/universe/systems/${sid}/`, { signal });
+        const { data } = await esiFetch(`/universe/systems/${sid}/`, { signal, priority });
         if (data && typeof (data as { security_status?: number }).security_status === 'number') {
           const sec = (data as { security_status: number }).security_status;
           map.set(sid, sec);
@@ -555,8 +724,17 @@ async function resolveSystemSecurityBatch(systemIds: number[], signal?: AbortSig
   return map;
 }
 
-async function fetchItemHistory30d(regionId: number, typeId: number, signal?: AbortSignal): Promise<number> {
-  const { status, data } = await esiFetch(`/markets/${regionId}/history/?type_id=${typeId}`, { signal });
+async function fetchItemHistory30d(
+  regionId: number,
+  typeId: number,
+  signal?: AbortSignal,
+  priority: EsiPriority = 'manual',
+): Promise<number> {
+  const { status, data } = await esiFetch(`/markets/${regionId}/history/?type_id=${typeId}`, {
+    signal,
+    priority,
+    kind: 'history',
+  });
   if (status === 404 || !Array.isArray(data)) {
     setSyncCacheTimestamp(regionId, typeId, 'history');
     return 0;
@@ -586,6 +764,7 @@ async function fetchItemHistory30d(regionId: number, typeId: number, signal?: Ab
 }
 
 type RawEsiOrder = {
+  type_id?: number;
   is_buy_order?: boolean;
   price?: number;
   volume_remain?: number;
@@ -599,6 +778,7 @@ async function persistFetchedOrders(
   fetchedAt: string,
   collected: RawEsiOrder[],
   signal?: AbortSignal,
+  priority: EsiPriority = 'manual',
 ): Promise<void> {
   if (collected.length === 0) {
     setSyncCacheTimestamp(regionId, typeId, 'orders', fetchedAt);
@@ -616,6 +796,7 @@ async function persistFetchedOrders(
   const secMap = await resolveSystemSecurityBatch(
     validOrders.map((o) => Number(o.system_id ?? 0)).filter((sid) => sid > 0),
     signal,
+    priority,
   );
 
   // Batch-resolve uncached NPC station names (avoid 403s on player structures >= 1e12)
@@ -631,7 +812,7 @@ async function persistFetchedOrders(
     const missingStations = npcLocationIds.filter((id) => !cachedStations.has(id));
     if (missingStations.length > 0) {
       try {
-        const namesMap = await resolveUniverseNames(missingStations, signal);
+        const namesMap = await resolveUniverseNames(missingStations, signal, priority);
         upsertStationNames(
           Array.from(namesMap.entries()).map(([locationId, name]) => ({ locationId, name })),
         );
@@ -661,7 +842,12 @@ async function persistFetchedOrders(
   );
 }
 
-async function fetchItemLiveOrders(regionId: number, typeId: number, signal?: AbortSignal): Promise<number> {
+async function fetchItemLiveOrders(
+  regionId: number,
+  typeId: number,
+  signal?: AbortSignal,
+  priority: EsiPriority = 'manual',
+): Promise<number> {
   const fetchedAt = new Date().toISOString();
   const collected: RawEsiOrder[] = [];
 
@@ -669,7 +855,7 @@ async function fetchItemLiveOrders(regionId: number, typeId: number, signal?: Ab
   for (let page = 1; page <= maxPages; page++) {
     const { status, data, headers } = await esiFetch(
       `/markets/${regionId}/orders/?order_type=all&type_id=${typeId}&page=${page}`,
-      { signal },
+      { signal, priority },
     );
     if (status === 404 || !Array.isArray(data)) break;
     collected.push(...(data as RawEsiOrder[]));
@@ -677,7 +863,7 @@ async function fetchItemLiveOrders(regionId: number, typeId: number, signal?: Ab
     if (page >= totalPages) break;
   }
 
-  await persistFetchedOrders(regionId, typeId, fetchedAt, collected, signal);
+  await persistFetchedOrders(regionId, typeId, fetchedAt, collected, signal, priority);
   return collected.length;
 }
 
@@ -724,6 +910,8 @@ export async function runPriceSync(params: {
   emitEvent({ type: 'sync_progress', status: getSyncStatus() });
 
   try {
+    // Small single-item / few-item requests get guaranteed manual priority; large batch syncs use scanner priority
+    const lanePriority: EsiPriority = uniqueIds.length <= 5 ? 'manual' : 'scanner';
     let idx = 0;
     let ordersWithinRule = 0;
     let historyWithinRule = 0;
@@ -739,14 +927,14 @@ export async function runPriceSync(params: {
             const needsHistory = historyOnly || params.forceHistory || !historyFresh;
             if (needsHistory) {
               if (historyFresh) historyWithinRule++;
-              await fetchItemHistory30d(params.regionId, tid, abort.signal);
+              await fetchItemHistory30d(params.regionId, tid, abort.signal, lanePriority);
               didWork = true;
             }
           }
           if (params.includeOrders) {
             const ordersFresh = isOrdersFresh(params.regionId, tid);
             if (ordersFresh) ordersWithinRule++;
-            await fetchItemLiveOrders(params.regionId, tid, abort.signal);
+            await fetchItemLiveOrders(params.regionId, tid, abort.signal, lanePriority);
             didWork = true;
           }
           if (!didWork) {
@@ -982,5 +1170,385 @@ export async function compareItemAcrossRegions(params: {
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
   return { fetched: fetchedCount, ruleExceeded: ruleExceededCount };
 }
+
+// ============================================================================
+// Market Scanner ESI Engine (strictly runs on 'scanner' priority lane)
+// ============================================================================
+
+let activeScannerAbort: AbortController | null = null;
+let scannerJob: Omit<ScannerJobStatus, 'budget'> = {
+  running: false,
+  kind: 'idle',
+  label: '',
+  total: 0,
+  completed: 0,
+  failed: 0,
+  currentDetail: '',
+  lastError: null,
+  finishedAt: null,
+};
+
+export function getScannerJobStatus(): ScannerJobStatus {
+  return {
+    ...scannerJob,
+    budget: getEsiBudgetStatus(),
+  };
+}
+
+function emitScannerProgress(): void {
+  emitEvent({ type: 'scanner_progress', status: getScannerJobStatus() });
+}
+
+export function abortActiveScanner(): void {
+  if (activeScannerAbort) {
+    activeScannerAbort.abort();
+    activeScannerAbort = null;
+  }
+}
+
+export async function runRegionBulkOrderScan(
+  regionIds: number[],
+  force = false,
+): Promise<void> {
+  if (scannerJob.running) {
+    throw new Error('Es läuft bereits ein Scanner-Abruf.');
+  }
+
+  const uniqueRegionIds = Array.from(new Set(regionIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueRegionIds.length === 0) return;
+
+  const existingScans = new Map(getScannerRegionScans().map((s) => [s.regionId, s]));
+  const regionNames = new Map(
+    getRegions().map((r) => [r.regionId, r.hubName ? `${r.name} (${r.hubName})` : r.name]),
+  );
+
+  const pendingRegionIds = force
+    ? uniqueRegionIds
+    : uniqueRegionIds.filter((rid) => !existingScans.get(rid)?.fresh);
+
+  if (pendingRegionIds.length === 0) {
+    emitEvent({
+      type: 'toast',
+      level: 'info',
+      message: 'Ausgewählte Regionen sind bereits frisch (< 5 Min. Cache).',
+    });
+    return;
+  }
+
+  const abort = new AbortController();
+  activeScannerAbort = abort;
+
+  scannerJob = {
+    running: true,
+    kind: 'bulk_orders',
+    label: `Bulk-Orders (${pendingRegionIds.length} ${pendingRegionIds.length === 1 ? 'Region' : 'Regionen'})`,
+    total: pendingRegionIds.length,
+    completed: 0,
+    failed: 0,
+    currentDetail: 'Starte regionalen Bulk-Order-Scan…',
+    lastError: null,
+    finishedAt: null,
+  };
+  emitScannerProgress();
+
+  let totalOrdersSaved = 0;
+  let regionsCompleted = 0;
+
+  try {
+    for (const rid of pendingRegionIds) {
+      if (abort.signal.aborted) break;
+      const rName = regionNames.get(rid) ?? `Region #${rid}`;
+      scannerJob.currentDetail = `${rName}: Lade Seite 1…`;
+      emitScannerProgress();
+
+      try {
+        const first = await esiFetch(`/markets/${rid}/orders/?order_type=all&page=1`, {
+          signal: abort.signal,
+          priority: 'scanner',
+        });
+
+        const totalPages = Math.max(1, Math.min(Number(first.headers.get('x-pages') ?? 1), 600));
+        const allOrders: RawEsiOrder[] = Array.isArray(first.data) ? [...(first.data as RawEsiOrder[])] : [];
+
+        scannerJob.total = totalPages;
+        scannerJob.completed = 1;
+        scannerJob.currentDetail = `${rName}: Seite 1/${totalPages} (${allOrders.length.toLocaleString('de-DE')} Orders)`;
+        emitScannerProgress();
+
+        if (totalPages > 1) {
+          const pagesToFetch = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
+          let pIdx = 0;
+          const worker = async () => {
+            while (pIdx < pagesToFetch.length && !abort.signal.aborted) {
+              const page = pagesToFetch[pIdx++];
+              try {
+                const res = await esiFetch(`/markets/${rid}/orders/?order_type=all&page=${page}`, {
+                  signal: abort.signal,
+                  priority: 'scanner',
+                });
+                if (Array.isArray(res.data)) {
+                  allOrders.push(...(res.data as RawEsiOrder[]));
+                }
+                scannerJob.completed++;
+                if (scannerJob.completed % 5 === 0 || scannerJob.completed === totalPages) {
+                  scannerJob.currentDetail = `${rName}: Seite ${scannerJob.completed}/${totalPages} (${allOrders.length.toLocaleString('de-DE')} Orders)`;
+                  emitScannerProgress();
+                }
+              } catch (err: unknown) {
+                if (abort.signal.aborted) break;
+                scannerJob.failed++;
+                scannerJob.lastError = err instanceof Error ? err.message : String(err);
+                if (scannerJob.lastError.includes('Rate-Limit')) break;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: 3 }, () => worker()));
+        }
+
+        if (abort.signal.aborted) break;
+
+        // Resolve security statuses for uncached solar systems in this region (cached permanently in SQLite)
+        const valid = allOrders.filter(
+          (o) =>
+            Number.isFinite(Number(o.type_id)) &&
+            Number(o.type_id) > 0 &&
+            Number.isFinite(Number(o.price)) &&
+            Number(o.price) > 0,
+        );
+        const sysIds = Array.from(
+          new Set(valid.map((o) => Number(o.system_id ?? 0)).filter((sid) => sid > 0)),
+        );
+        const uncachedSys = sysIds.filter((sid) => getCachedSystemSecurity(sid) === null);
+        if (uncachedSys.length > 0 && !abort.signal.aborted) {
+          scannerJob.currentDetail = `${rName}: Lade Sicherheitsstatus (${uncachedSys.length} Systeme)…`;
+          emitScannerProgress();
+        }
+        const secMap = await resolveSystemSecurityBatch(sysIds, abort.signal, 'scanner');
+
+        if (abort.signal.aborted) break;
+
+        scannerJob.currentDetail = `${rName}: Speichere ${valid.length.toLocaleString('de-DE')} Orders…`;
+        emitScannerProgress();
+
+        const saved = saveRegionBulkOrders(
+          rid,
+          valid.map((o) => {
+            const locId = Number(o.location_id ?? 0);
+            const sysId = Number(o.system_id ?? 0);
+            return {
+              typeId: Number(o.type_id),
+              isBuy: Boolean(o.is_buy_order),
+              price: Number(o.price),
+              volumeRemain: Number(o.volume_remain ?? 0),
+              locationId: locId,
+              systemId: sysId,
+              securityStatus: secMap.get(sysId) ?? null,
+              isPlayerStructure: locId >= PLAYER_STRUCTURE_THRESHOLD,
+            };
+          }),
+          totalPages,
+        );
+
+        totalOrdersSaved += saved.orderCount;
+        regionsCompleted++;
+      } catch (err: unknown) {
+        if (abort.signal.aborted) break;
+        scannerJob.failed++;
+        scannerJob.lastError = err instanceof Error ? err.message : String(err);
+        if (scannerJob.lastError.includes('Rate-Limit')) break;
+      }
+    }
+
+    emitEvent({
+      type: 'toast',
+      level: abort.signal.aborted ? 'info' : scannerJob.failed > 0 ? 'warn' : 'success',
+      message: abort.signal.aborted
+        ? 'Regionaler Bulk-Scan abgebrochen.'
+        : `Bulk-Scan abgeschlossen: ${regionsCompleted} ${regionsCompleted === 1 ? 'Region' : 'Regionen'} (${totalOrdersSaved.toLocaleString('de-DE')} Orders).`,
+    });
+  } finally {
+    scannerJob.running = false;
+    scannerJob.kind = 'idle';
+    scannerJob.currentDetail = '';
+    scannerJob.finishedAt = new Date().toISOString();
+    activeScannerAbort = null;
+    emitScannerProgress();
+  }
+}
+
+export async function runScannerHistorySync(params: {
+  regionId: number;
+  typeIds: number[];
+}): Promise<void> {
+  if (scannerJob.running) {
+    throw new Error('Es läuft bereits ein Scanner-Abruf.');
+  }
+
+  const yesterday = getYesterdayUtcStr();
+  const uniqueIds = Array.from(new Set(params.typeIds.filter((id) => Number.isInteger(id) && id > 0)));
+  const pendingIds = uniqueIds.filter((tid) => !isHistoryFresh(params.regionId, tid, false, yesterday));
+
+  if (pendingIds.length === 0) {
+    emitEvent({
+      type: 'toast',
+      level: 'info',
+      message: `Alle ${uniqueIds.length} ausgewählten Items haben bereits aktuelle 24h-Preishistorie.`,
+    });
+    return;
+  }
+
+  const abort = new AbortController();
+  activeScannerAbort = abort;
+
+  const db = getDb();
+  const nameRows = db
+    .prepare(`SELECT type_id, name FROM item_types WHERE type_id IN (${pendingIds.map(() => '?').join(',')})`)
+    .all(...pendingIds) as Array<{ type_id: number; name: string }>;
+  const nameMap = new Map(nameRows.map((r) => [r.type_id, r.name]));
+
+  scannerJob = {
+    running: true,
+    kind: 'history_sync',
+    label: `Historie nachladen (${pendingIds.length} Items)`,
+    total: pendingIds.length,
+    completed: 0,
+    failed: 0,
+    currentDetail: 'Starte gedrosselten Historien-Abruf…',
+    lastError: null,
+    finishedAt: null,
+  };
+  emitScannerProgress();
+
+  try {
+    let idx = 0;
+    const worker = async () => {
+      while (idx < pendingIds.length && !abort.signal.aborted) {
+        const tid = pendingIds[idx++];
+        const itemName = nameMap.get(tid) ?? `Item #${tid}`;
+        scannerJob.currentDetail = `${itemName} (${scannerJob.completed + 1}/${pendingIds.length})`;
+        try {
+          await fetchItemHistory30d(params.regionId, tid, abort.signal, 'scanner');
+          scannerJob.completed++;
+        } catch (err: unknown) {
+          if (abort.signal.aborted) break;
+          scannerJob.failed++;
+          scannerJob.lastError = err instanceof Error ? err.message : String(err);
+          if (scannerJob.lastError.includes('Rate-Limit')) break;
+        }
+        emitScannerProgress();
+      }
+    };
+
+    await Promise.all(Array.from({ length: 2 }, () => worker()));
+
+    emitEvent({
+      type: 'toast',
+      level: abort.signal.aborted ? 'info' : scannerJob.failed > 0 ? 'warn' : 'success',
+      message: abort.signal.aborted
+        ? `Historien-Abruf abgebrochen (${scannerJob.completed}/${pendingIds.length}).`
+        : `Historie aktualisiert: ${scannerJob.completed}/${pendingIds.length} Items geladen.`,
+    });
+  } finally {
+    scannerJob.running = false;
+    scannerJob.kind = 'idle';
+    scannerJob.currentDetail = '';
+    scannerJob.finishedAt = new Date().toISOString();
+    activeScannerAbort = null;
+    emitScannerProgress();
+  }
+}
+
+export async function resolveScannerArbitrageMetadata(params: {
+  routePairs: Array<{ origin: number; dest: number }>;
+  stationIds: number[];
+  typeIds: number[];
+  routeFlag: RouteFlag;
+  maxRoutes?: number;
+  signal?: AbortSignal;
+}): Promise<{ routesResolved: number; namesResolved: number }> {
+  let routesResolved = 0;
+  let namesResolved = 0;
+
+  // 1. Batch-resolve missing NPC station names & item names in minimal POST /universe/names/ calls
+  const idsToResolve = Array.from(
+    new Set([
+      ...params.stationIds.filter((id) => id > 0 && id < PLAYER_STRUCTURE_THRESHOLD),
+      ...params.typeIds.filter((id) => id > 0),
+    ]),
+  );
+  if (idsToResolve.length > 0 && !params.signal?.aborted) {
+    try {
+      const resolvedNames = await resolveUniverseNames(idsToResolve, params.signal, 'scanner');
+      const stationSet = new Set(params.stationIds);
+      const typeSet = new Set(params.typeIds);
+      const stationsToSave: Array<{ locationId: number; name: string }> = [];
+      const typesToSave: Array<{ typeId: number; name: string }> = [];
+      for (const [id, name] of resolvedNames.entries()) {
+        if (stationSet.has(id)) stationsToSave.push({ locationId: id, name });
+        if (typeSet.has(id)) typesToSave.push({ typeId: id, name });
+        namesResolved++;
+      }
+      if (stationsToSave.length > 0) upsertStationNames(stationsToSave);
+      if (typesToSave.length > 0) upsertItemTypes(typesToSave);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // 2. Resolve uncached system routes (capped per request so scanner tickets stay gentle)
+  const budget = getEsiBudgetStatus();
+  const maxAllowed = Math.min(params.maxRoutes ?? 25, Math.max(0, budget.scannerAvailableNow));
+  const pendingPairs: Array<{ origin: number; dest: number }> = [];
+  const seen = new Set<string>();
+  for (const p of params.routePairs) {
+    if (p.origin === p.dest || p.origin <= 0 || p.dest <= 0) continue;
+    const key = p.origin < p.dest ? `${p.origin}:${p.dest}` : `${p.dest}:${p.origin}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (getCachedRouteJumps(p.origin, p.dest, params.routeFlag) !== null) continue;
+    pendingPairs.push(p);
+    if (pendingPairs.length >= maxAllowed) break;
+  }
+
+  if (pendingPairs.length > 0 && !params.signal?.aborted) {
+    const toUpsert: Array<{
+      originSystemId: number;
+      destinationSystemId: number;
+      routeFlag: RouteFlag;
+      jumps: number;
+    }> = [];
+
+    let idx = 0;
+    const worker = async () => {
+      while (idx < pendingPairs.length && !params.signal?.aborted) {
+        const pair = pendingPairs[idx++];
+        try {
+          const { status, data } = await esiFetch(
+            `/route/${pair.origin}/${pair.dest}/?flag=${params.routeFlag}`,
+            { signal: params.signal, priority: 'scanner' },
+          );
+          if (status === 200 && Array.isArray(data)) {
+            const jumps = Math.max(0, data.length - 1);
+            toUpsert.push({
+              originSystemId: pair.origin,
+              destinationSystemId: pair.dest,
+              routeFlag: params.routeFlag,
+              jumps,
+            });
+            routesResolved++;
+          }
+        } catch {
+          // unreachable route (e.g. disconnected/Pochven) or rate limit — skip gracefully
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(3, pendingPairs.length) }, () => worker()));
+    if (toUpsert.length > 0) upsertRouteJumps(toUpsert);
+  }
+
+  return { routesResolved, namesResolved };
+}
+
 
 
