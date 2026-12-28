@@ -1601,6 +1601,60 @@ export function MarketView({
               })()}
             </div>
 
+            {/* Notice when prices/history were requested for this region and EVE ESI returned no data */}
+            {itemDetail && (() => {
+              const activeRegion = regions.find((r) => r.regionId === regionId);
+              const regionLabel = activeRegion
+                ? activeRegion.hubName
+                  ? `${activeRegion.name} (${activeRegion.hubName})`
+                  : activeRegion.name
+                : `Region #${regionId}`;
+              const ordersChecked = itemDetail.syncMeta?.ordersFetchedAt ?? null;
+              const historyChecked = itemDetail.syncMeta?.historyFetchedAt ?? null;
+              const ordersEmptyAfterFetch =
+                Boolean(ordersChecked) &&
+                itemDetail.snapshots.length === 0 &&
+                itemDetail.topSellOrders.length === 0 &&
+                itemDetail.topBuyOrders.length === 0;
+              const historyEmptyAfterFetch =
+                Boolean(historyChecked) && itemDetail.history.length === 0;
+
+              const showNotice =
+                (range === 'live' && ordersEmptyAfterFetch) ||
+                (range !== 'live' && historyEmptyAfterFetch);
+              if (!showNotice) return null;
+
+              const checkedAt = range === 'live' ? ordersChecked : historyChecked;
+              return (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#fbbf24]/35 bg-[#451a03]/35 px-4 py-2.5 text-xs text-[#fef3c7]">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#fbbf24]" />
+                    <div>
+                      <span className="font-semibold text-[#fef3c7]">
+                        {range === 'live'
+                          ? `Keine Live-Preise für diese Region (${regionLabel}) verfügbar`
+                          : `Keine Preishistorie für diese Region (${regionLabel}) verfügbar`}
+                      </span>
+                      <span className="text-[#fde68a]/85">
+                        {checkedAt ? ` · Stand Abfrage: ${formatDateTime(checkedAt)}` : ''}.{' '}
+                        {range === 'live'
+                          ? 'Laut EVE ESI existieren in dieser Region aktuell keine aktiven Buy- oder Sell-Orders.'
+                          : 'Laut EVE ESI wurden in dieser Region für dieses Item keine historischen Handelsdaten erfasst.'}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCompareOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#fbbf24]/45 bg-[#451a03]/90 px-2.5 py-1 text-[11px] font-semibold text-[#fef3c7] transition-colors hover:bg-[#78350f]/90 whitespace-nowrap"
+                  >
+                    <Globe className="h-3 w-3" />
+                    <span>Andere Regionen prüfen</span>
+                  </button>
+                </div>
+              );
+            })()}
+
             {/* Period Summary Strip: Highest / Lowest / Volume / Orders */}
             {itemDetail && periodStats && (
               <div className="mt-4 grid grid-cols-2 divide-y divide-white/[0.06] border-y border-white/[0.07] py-3 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
@@ -1709,26 +1763,58 @@ export function MarketView({
 
             <div className="mt-3 w-full">
               {!itemDetail || chartData.length === 0 ? (
-                <div className="flex h-60 flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-white/[0.01] text-center text-xs text-[#667085]">
-                  <p>
-                    {!itemDetail
-                      ? 'Wähle unten ein Item aus, um seinen Preisverlauf anzuzeigen.'
-                      : range === 'live'
-                        ? 'Noch keine Live-Order-Snapshots für dieses Item gespeichert.'
-                        : 'Noch keine Preishistorie in der lokalen Datenbank.'}
-                  </p>
-                  {itemDetail && (
-                    <button
-                      type="button"
-                      onClick={() => void triggerPriceSync([itemDetail.item.typeId])}
-                      className="mt-3 text-[#4ade80] underline hover:text-[#86efac]"
-                    >
-                      {range === 'live'
-                        ? 'Live-Orders jetzt aus ESI abrufen'
-                        : 'Preishistorie jetzt aus ESI abrufen'}
-                    </button>
-                  )}
-                </div>
+                (() => {
+                  const activeRegion = regions.find((r) => r.regionId === regionId);
+                  const regionLabel = activeRegion
+                    ? activeRegion.hubName
+                      ? `${activeRegion.name} (${activeRegion.hubName})`
+                      : activeRegion.name
+                    : `Region #${regionId}`;
+                  const checkedAt =
+                    range === 'live'
+                      ? itemDetail?.syncMeta?.ordersFetchedAt ?? null
+                      : itemDetail?.syncMeta?.historyFetchedAt ?? null;
+                  const alreadyFetchedEmpty = Boolean(itemDetail && checkedAt);
+                  return (
+                    <div className="flex h-60 flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-white/[0.01] px-6 text-center text-xs text-[#667085]">
+                      <p className={alreadyFetchedEmpty ? 'text-[#fde68a]' : undefined}>
+                        {!itemDetail
+                          ? 'Wähle unten ein Item aus, um seinen Preisverlauf anzuzeigen.'
+                          : alreadyFetchedEmpty
+                            ? range === 'live'
+                              ? `Für dieses Item sind in ${regionLabel} aktuell keine Live-Orders verfügbar (geprüft am ${formatDateTime(checkedAt)}).`
+                              : `Für dieses Item ist in ${regionLabel} keine Preishistorie verfügbar (geprüft am ${formatDateTime(checkedAt)}).`
+                            : range === 'live'
+                              ? 'Noch keine Live-Order-Snapshots für dieses Item gespeichert.'
+                              : 'Noch keine Preishistorie in der lokalen Datenbank.'}
+                      </p>
+                      {itemDetail && (
+                        <div className="mt-3 flex flex-wrap items-center justify-center gap-4">
+                          <button
+                            type="button"
+                            onClick={() => void triggerPriceSync([itemDetail.item.typeId])}
+                            className="text-[#4ade80] underline hover:text-[#86efac]"
+                          >
+                            {alreadyFetchedEmpty
+                              ? 'Erneut aus ESI anfragen'
+                              : range === 'live'
+                                ? 'Live-Orders jetzt aus ESI abrufen'
+                                : 'Preishistorie jetzt aus ESI abrufen'}
+                          </button>
+                          {alreadyFetchedEmpty && (
+                            <button
+                              type="button"
+                              onClick={() => setCompareOpen(true)}
+                              className="text-[#fde68a] underline hover:text-[#fef3c7]"
+                            >
+                              Regionen vergleichen
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
               ) : (
                 <>
                   {/* Main Price Chart */}

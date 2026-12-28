@@ -966,6 +966,16 @@ export async function runPriceSync(params: {
     let idx = 0;
     let ordersWithinRule = 0;
     let historyWithinRule = 0;
+    const unavailableNames: string[] = [];
+    const regionRow = db
+      .prepare(`SELECT name, hub_name FROM regions WHERE region_id = ?`)
+      .get(params.regionId) as { name: string; hub_name: string | null } | undefined;
+    const regionLabel = regionRow
+      ? regionRow.hub_name
+        ? `${regionRow.name} (${regionRow.hub_name})`
+        : regionRow.name
+      : `Region #${params.regionId}`;
+
     const worker = async () => {
       while (idx < uniqueIds.length && !abort.signal.aborted) {
         const tid = uniqueIds[idx++];
@@ -973,24 +983,43 @@ export async function runPriceSync(params: {
         syncStatus.currentItem = label;
         try {
           let didWork = false;
+          let historyCount: number | null = null;
+          let ordersCount: number | null = null;
+
           if (includeHistory) {
             const historyFresh = isHistoryFresh(params.regionId, tid, false, yesterday);
             const needsHistory = historyOnly || params.forceHistory || !historyFresh;
             if (needsHistory) {
               if (historyFresh) historyWithinRule++;
-              await fetchItemHistory30d(params.regionId, tid, abort.signal, lanePriority);
+              historyCount = await fetchItemHistory30d(params.regionId, tid, abort.signal, lanePriority);
               didWork = true;
+            } else {
+              const existingHist = db
+                .prepare(`SELECT COUNT(*) AS cnt FROM price_history WHERE region_id = ? AND type_id = ?`)
+                .get(params.regionId, tid) as { cnt: number } | undefined;
+              historyCount = Number(existingHist?.cnt ?? 0);
             }
           }
           if (params.includeOrders) {
             const ordersFresh = isOrdersFresh(params.regionId, tid);
             if (ordersFresh) ordersWithinRule++;
-            await fetchItemLiveOrders(params.regionId, tid, abort.signal, lanePriority);
+            ordersCount = await fetchItemLiveOrders(params.regionId, tid, abort.signal, lanePriority);
             didWork = true;
           }
           if (!didWork) {
             syncStatus.skipped++;
           }
+
+          const historyUnavailable = includeHistory && historyCount === 0;
+          const ordersUnavailable = params.includeOrders && ordersCount === 0;
+          const allRequestedUnavailable =
+            (includeHistory && params.includeOrders && historyUnavailable && ordersUnavailable) ||
+            (includeHistory && !params.includeOrders && historyUnavailable) ||
+            (!includeHistory && params.includeOrders && ordersUnavailable);
+          if (allRequestedUnavailable) {
+            unavailableNames.push(label);
+          }
+
           syncStatus.completed++;
         } catch (err: unknown) {
           if (abort.signal.aborted) break;
@@ -1015,13 +1044,37 @@ export async function runPriceSync(params: {
         : includeHistory && !params.includeOrders
           ? 'Preishistorie aktualisiert'
           : 'Preise aktualisiert';
+    const dataKindLabel =
+      params.includeOrders && !includeHistory
+        ? 'Live-Orders'
+        : includeHistory && !params.includeOrders
+          ? 'Preishistorie'
+          : 'Preise';
     const cacheSuffix = syncStatus.skipped > 0 ? `, ${syncStatus.skipped} aus Cache` : '';
+
+    let toastLevel: 'success' | 'warn' = syncStatus.failed > 0 || ruleHints.length > 0 || unavailableNames.length > 0 ? 'warn' : 'success';
+    let toastMessage: string;
+    if (abort.signal.aborted) {
+      toastMessage = 'Preisabruf abgebrochen.';
+      toastLevel = 'warn';
+    } else if (uniqueIds.length === 1 && unavailableNames.length === 1 && syncStatus.failed === 0) {
+      toastMessage = `Keine ${dataKindLabel} für „${unavailableNames[0]}“ in ${regionLabel} verfügbar${hintSuffix}.`;
+      toastLevel = 'warn';
+    } else if (unavailableNames.length > 0 && unavailableNames.length === syncStatus.completed && syncStatus.failed === 0) {
+      toastMessage = `In ${regionLabel} sind für die ${unavailableNames.length} angefragten Items keine ${dataKindLabel} verfügbar${hintSuffix}.`;
+      toastLevel = 'warn';
+    } else {
+      const emptySuffix =
+        unavailableNames.length > 0
+          ? ` · Keine ${dataKindLabel} in ${regionLabel} für ${unavailableNames.length} Item(s)`
+          : '';
+      toastMessage = `${actionLabel} (${syncStatus.completed}/${syncStatus.total}${cacheSuffix})${emptySuffix}${hintSuffix}.`;
+    }
+
     emitEvent({
       type: 'toast',
-      level: syncStatus.failed > 0 || ruleHints.length > 0 ? 'warn' : 'success',
-      message: abort.signal.aborted
-        ? 'Preisabruf abgebrochen.'
-        : `${actionLabel} (${syncStatus.completed}/${syncStatus.total}${cacheSuffix})${hintSuffix}.`,
+      level: toastLevel,
+      message: toastMessage,
     });
   } catch (err: unknown) {
     syncStatus.lastError = err instanceof Error ? err.message : String(err);

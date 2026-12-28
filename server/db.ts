@@ -146,6 +146,8 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL,
       started_at TEXT NOT NULL,
       payout_rate REAL NOT NULL DEFAULT 90,
+      orca_tax_rate REAL NOT NULL DEFAULT 10,
+      orca_tax_excluded_pilots TEXT NOT NULL DEFAULT '[]',
       price_region_id INTEGER NOT NULL DEFAULT 10000002,
       status TEXT NOT NULL DEFAULT 'active',
       notes TEXT NOT NULL DEFAULT '',
@@ -318,6 +320,8 @@ export function getDb(): DatabaseSync {
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_at TEXT;`,
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_prices TEXT;`,
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_compressed_prices TEXT;`,
+    `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_rate REAL NOT NULL DEFAULT 10;`,
+    `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_excluded_pilots TEXT NOT NULL DEFAULT '[]';`,
   ]) {
     try {
       db.exec(sql);
@@ -666,7 +670,11 @@ export function listSessions(): FleetSession[] {
   const rows = db
     .prepare(`
       SELECT
-        s.id, s.name, s.created_at, s.started_at, s.payout_rate, s.price_region_id, s.status, s.frozen_at, s.notes, s.compressed_items, s.auto_compress,
+        s.id, s.name, s.created_at, s.started_at, s.payout_rate,
+        s.orca_tax_rate, s.orca_tax_excluded_pilots,
+        s.price_region_id, s.status, s.frozen_at,
+        CASE WHEN s.frozen_prices IS NOT NULL THEN 1 ELSE 0 END AS has_frozen_prices,
+        s.notes, s.compressed_items, s.auto_compress,
         COUNT(DISTINCT e.id) AS entry_count,
         COUNT(DISTINCT e.character_name) AS pilot_count,
         COUNT(DISTINCT f.id) AS file_count
@@ -686,15 +694,26 @@ export function listSessions(): FleetSession[] {
     } catch {
       compressedItems = [];
     }
+    let orcaTaxExcludedPilots: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.orca_tax_excluded_pilots ?? '[]'));
+      if (Array.isArray(parsed)) orcaTaxExcludedPilots = parsed.map(String);
+    } catch {
+      orcaTaxExcludedPilots = [];
+    }
+    const rawOrcaRate = Number(r.orca_tax_rate ?? 10);
     return {
       id: String(r.id),
       name: String(r.name),
       createdAt: String(r.created_at),
       startedAt: String(r.started_at),
       payoutRate: Number(r.payout_rate),
+      orcaTaxRate: Number.isFinite(rawOrcaRate) ? Math.max(0, Math.min(10, rawOrcaRate)) : 10,
+      orcaTaxExcludedPilots,
       priceRegionId: Number(r.price_region_id),
       status: r.status === 'archived' ? 'archived' : 'active',
       frozenAt: r.frozen_at ? String(r.frozen_at) : null,
+      hasFrozenPrices: Boolean(r.has_frozen_prices),
       notes: String(r.notes ?? ''),
       compressedItems,
       autoCompress: Boolean(r.auto_compress),
@@ -764,9 +783,21 @@ function freezeSessionPrices(sessionId: string, frozenAt?: string): void {
   `).run(ts, JSON.stringify(prices), JSON.stringify(compressedPrices), sessionId);
 }
 
+export function clearSessionFrozenPrices(sessionId: string): void {
+  const db = getDb();
+  db.prepare(`
+    UPDATE fleet_sessions
+    SET frozen_at = NULL,
+        frozen_prices = NULL,
+        frozen_compressed_prices = NULL
+    WHERE id = ?
+  `).run(sessionId);
+}
+
 export function createSession(input: {
   name: string;
   payoutRate?: number;
+  orcaTaxRate?: number;
   priceRegionId?: number;
   notes?: string;
 }): FleetSession {
@@ -775,21 +806,29 @@ export function createSession(input: {
   const id = crypto.randomUUID().slice(0, 8);
   const now = new Date().toISOString();
   const payoutRate = input.payoutRate ?? settings.defaultPayoutRate ?? 90;
+  const orcaTaxRate =
+    typeof input.orcaTaxRate === 'number' && Number.isFinite(input.orcaTaxRate)
+      ? Math.max(0, Math.min(10, input.orcaTaxRate))
+      : 10;
   const priceRegionId = input.priceRegionId ?? settings.defaultRegionId ?? 10000002;
   const notes = input.notes ?? '';
 
   // Auto-freeze all previously active sessions so their payout prices stay locked in history
   const activeRows = db
-    .prepare(`SELECT id FROM fleet_sessions WHERE status = 'active'`)
-    .all() as Array<{ id: string }>;
+    .prepare(`SELECT id, frozen_prices FROM fleet_sessions WHERE status = 'active'`)
+    .all() as Array<{ id: string; frozen_prices: string | null }>;
   for (const r of activeRows) {
-    freezeSessionPrices(String(r.id), now);
+    if (r.frozen_prices == null) {
+      freezeSessionPrices(String(r.id), now);
+    } else {
+      db.prepare(`UPDATE fleet_sessions SET status = 'archived' WHERE id = ?`).run(String(r.id));
+    }
   }
 
   db.prepare(`
-    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, price_region_id, status, notes, compressed_items, auto_compress, frozen_at, frozen_prices, frozen_compressed_prices)
-    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '[]', 0, NULL, NULL, NULL)
-  `).run(id, input.name.trim(), now, now, payoutRate, priceRegionId, notes);
+    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, orca_tax_rate, orca_tax_excluded_pilots, price_region_id, status, notes, compressed_items, auto_compress, frozen_at, frozen_prices, frozen_compressed_prices)
+    VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 'active', ?, '[]', 0, NULL, NULL, NULL)
+  `).run(id, input.name.trim(), now, now, payoutRate, orcaTaxRate, priceRegionId, notes);
 
   updateSettings({ activeSessionId: id });
   return {
@@ -798,9 +837,12 @@ export function createSession(input: {
     createdAt: now,
     startedAt: now,
     payoutRate,
+    orcaTaxRate,
+    orcaTaxExcludedPilots: [],
     priceRegionId,
     status: 'active',
     frozenAt: null,
+    hasFrozenPrices: false,
     notes,
     compressedItems: [],
     autoCompress: false,
@@ -812,7 +854,20 @@ export function createSession(input: {
 
 export function updateSession(
   id: string,
-  patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
+  patch: Partial<
+    Pick<
+      FleetSession,
+      | 'name'
+      | 'payoutRate'
+      | 'orcaTaxRate'
+      | 'orcaTaxExcludedPilots'
+      | 'priceRegionId'
+      | 'status'
+      | 'notes'
+      | 'compressedItems'
+      | 'autoCompress'
+    >
+  > & { useLivePrices?: boolean },
 ): FleetSession | null {
   const db = getDb();
   const existing = db
@@ -820,11 +875,15 @@ export function updateSession(
     .get(id) as { id: string; status: string; frozen_prices: string | null } | undefined;
   if (!existing) return null;
 
-  const isCurrentlyArchived = existing.status === 'archived';
   const nextStatus = patch.status !== undefined ? (patch.status === 'archived' ? 'archived' : 'active') : existing.status;
 
-  if (patch.status === 'archived' && (!isCurrentlyArchived || existing.frozen_prices == null)) {
-    freezeSessionPrices(id);
+  // Only capture live prices when archiving a session that doesn't already hold frozen prices
+  if (patch.status === 'archived') {
+    if (existing.frozen_prices == null) {
+      freezeSessionPrices(id);
+    } else {
+      db.prepare(`UPDATE fleet_sessions SET status = 'archived' WHERE id = ?`).run(id);
+    }
   }
 
   const fields: string[] = [];
@@ -837,13 +896,28 @@ export function updateSession(
     fields.push('payout_rate = ?');
     values.push(Math.max(0, Math.min(200, Number(patch.payoutRate))));
   }
+  if (patch.orcaTaxRate !== undefined && nextStatus !== 'archived') {
+    fields.push('orca_tax_rate = ?');
+    values.push(Math.max(0, Math.min(10, Number(patch.orcaTaxRate))));
+  }
+  if (Array.isArray(patch.orcaTaxExcludedPilots) && nextStatus !== 'archived') {
+    const cleanPilots = Array.from(
+      new Set(patch.orcaTaxExcludedPilots.map((p) => String(p).trim()).filter(Boolean)),
+    );
+    fields.push('orca_tax_excluded_pilots = ?');
+    values.push(JSON.stringify(cleanPilots));
+  }
   if (patch.priceRegionId !== undefined && nextStatus !== 'archived') {
     fields.push('price_region_id = ?');
     values.push(Number(patch.priceRegionId));
   }
+  // Unlocking keeps frozen prices intact until the user explicitly requests live prices via button
   if (patch.status === 'active') {
-    fields.push('status = ?', 'frozen_at = NULL', 'frozen_prices = NULL', 'frozen_compressed_prices = NULL');
+    fields.push('status = ?');
     values.push('active');
+  }
+  if (patch.useLivePrices === true && nextStatus !== 'archived') {
+    fields.push('frozen_at = NULL', 'frozen_prices = NULL', 'frozen_compressed_prices = NULL');
   }
   if (patch.notes !== undefined) {
     fields.push('notes = ?');
@@ -972,12 +1046,10 @@ export function getSessionDetail(id: string, excludeFlags?: ExcludeFlags): {
     entryCount: Number(r.entry_count),
   }));
 
-  const frozenRow =
-    session.status === 'archived'
-      ? (db
-          .prepare(`SELECT frozen_prices, frozen_compressed_prices FROM fleet_sessions WHERE id = ?`)
-          .get(id) as { frozen_prices: string | null; frozen_compressed_prices: string | null } | undefined)
-      : undefined;
+  // Always honor frozen prices whenever present — even after unlocking — until explicitly cleared via button
+  const frozenRow = db
+    .prepare(`SELECT frozen_prices, frozen_compressed_prices FROM fleet_sessions WHERE id = ?`)
+    .get(id) as { frozen_prices: string | null; frozen_compressed_prices: string | null } | undefined;
 
   if (frozenRow?.frozen_prices) {
     try {

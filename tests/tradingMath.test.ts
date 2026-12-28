@@ -170,4 +170,62 @@ describe('fleet payouts & CSV formula neutralization', () => {
     // Semicolon triggers quoting
     assert.equal(escapeCsvCell('Veldspar; Ore'), '"Veldspar; Ore"');
   });
+
+  it('deducts Orca boost tax from enabled pilots and computes total boost earnings while exempting toggled-off pilots', () => {
+    const entries: LootEntry[] = [
+      {
+        id: 'a1',
+        sessionId: 's1',
+        timestamp: '2026.03.10 21:00:00',
+        characterName: 'Miner Alpha',
+        characterId: 1001,
+        itemName: 'Veldspar',
+        typeId: 1230,
+        itemGroup: 'Veldspar',
+        quantity: 1000,
+        sourceFile: 'f1.txt',
+      },
+      {
+        id: 'b1',
+        sessionId: 's1',
+        timestamp: '2026.03.10 21:00:00',
+        characterName: 'Orca Booster',
+        characterId: 1002,
+        itemName: 'Veldspar',
+        typeId: 1230,
+        itemGroup: 'Veldspar',
+        quantity: 500,
+        sourceFile: 'f1.txt',
+      },
+    ];
+    const prices: Record<string, SessionItemPrice> = {
+      Veldspar: {
+        itemName: 'Veldspar',
+        typeId: 1230,
+        unitPrice: 100,
+        source: 'order_buy',
+        regionId: 10000002,
+        updatedAt: null,
+      },
+    };
+    // Payout 90% => Miner Alpha gross = 90_000, Orca Booster gross = 45_000
+    // Orca Tax 10% with Orca Booster toggled OFF => Alpha pays 9_000 tax (net 81_000), Booster pays 0 tax (net 45_000)
+    const payout = computeFleetPayouts(entries, prices, 90, {}, [], false, 10, ['Orca Booster']);
+    const alpha = payout.pilots.find((p) => p.characterName === 'Miner Alpha')!;
+    const booster = payout.pilots.find((p) => p.characterName === 'Orca Booster')!;
+
+    assert.equal(alpha.grossPayout, 90_000);
+    assert.equal(alpha.orcaTaxEnabled, true);
+    assert.equal(alpha.orcaTaxAmount, 9_000);
+    assert.equal(alpha.totalPayout, 81_000);
+
+    assert.equal(booster.grossPayout, 45_000);
+    assert.equal(booster.orcaTaxEnabled, false);
+    assert.equal(booster.orcaTaxAmount, 0);
+    assert.equal(booster.totalPayout, 45_000);
+
+    assert.equal(payout.grossGrandTotal, 135_000);
+    assert.equal(payout.totalOrcaTax, 9_000);
+    assert.equal(payout.grandTotal, 126_000);
+  });
 });

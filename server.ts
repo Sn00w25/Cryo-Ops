@@ -13,6 +13,7 @@ import {
   DEFAULT_EXCLUDE_FLAGS,
   IMPORTED_LOGS_DIR,
   SAMPLE_LOGS_DIR,
+  clearSessionFrozenPrices,
   closeDb,
   createSession,
   deleteSession,
@@ -27,6 +28,7 @@ import {
   getScannerRegionScans,
   getSessionDetail,
   getSettings,
+  getSyncCacheTimestamp,
   listMarketGroups,
   listSessions,
   runArbitrageScanQuery,
@@ -376,6 +378,26 @@ async function startServer(): Promise<void> {
       }
       sanitized.payoutRate = Math.max(0, Math.min(200, rate));
     }
+    if (body.orcaTaxRate !== undefined) {
+      const taxRate = Number(body.orcaTaxRate);
+      if (!Number.isFinite(taxRate)) {
+        res.status(400).json({ error: 'Ungültige Orca-Tax-Rate.' });
+        return;
+      }
+      sanitized.orcaTaxRate = Math.max(0, Math.min(10, taxRate));
+    }
+    if (body.orcaTaxExcludedPilots !== undefined) {
+      if (!Array.isArray(body.orcaTaxExcludedPilots)) {
+        res.status(400).json({ error: 'Ungültige Pilotenliste für Orca-Tax.' });
+        return;
+      }
+      sanitized.orcaTaxExcludedPilots = body.orcaTaxExcludedPilots
+        .map((p) => String(p).trim())
+        .filter((p) => p.length > 0 && p.length <= 160);
+    }
+    if (body.useLivePrices !== undefined) {
+      sanitized.useLivePrices = body.useLivePrices === true;
+    }
     if (body.priceRegionId !== undefined) {
       const rid = parsePositiveInt(body.priceRegionId);
       if (rid === null) {
@@ -411,13 +433,16 @@ async function startServer(): Promise<void> {
     res.json(outcome);
   });
 
-  // Resolve Character & Item Type IDs + fetch ESI prices for a session's items
+  // Resolve Character & Item Type IDs + optionally switch unlocked session back to live prices on explicit button press
   app.post('/api/sessions/:id/resolve-esi', async (req, res) => {
     try {
       const detail = getSessionDetail(req.params.id);
       if (!detail) {
         res.status(404).json({ error: 'Session nicht gefunden.' });
         return;
+      }
+      if (req.body?.refreshPrices === true && detail.session.status !== 'archived') {
+        clearSessionFrozenPrices(req.params.id);
       }
       const resolved = await resolveSessionEntities(req.params.id);
       const updated = getSessionDetail(req.params.id);
@@ -682,6 +707,10 @@ async function startServer(): Promise<void> {
       topBuyOrders: snap.topBuyOrders,
       filteredSummary: snap.latestSummary,
       marketDepth: snap.marketDepth,
+      syncMeta: {
+        ordersFetchedAt: getSyncCacheTimestamp(regionId, typeId, 'orders'),
+        historyFetchedAt: getSyncCacheTimestamp(regionId, typeId, 'history'),
+      },
     });
   });
 

@@ -257,4 +257,84 @@ describe('SQLite market & 3-in-1 scanner queries (isolated DB)', () => {
     assert.equal(listing.results.length, 1);
     assert.equal(listing.results[0].tradableQty, 80);
   });
+
+  it('persists Orca tax settings and preserves frozen prices on unlock until explicitly cleared', () => {
+    const t1 = new Date(Date.now() - 3_600_000).toISOString();
+    const t2 = new Date().toISOString();
+    // Seed live buy order price = 500 ISK for Tritanium (typeId 34)
+    dbMod.saveOrderSnapshot(10000002, 34, t1, [
+      {
+        isBuy: true,
+        price: 500,
+        volumeRemain: 10_000,
+        locationId: 60003760,
+        systemId: 30000142,
+        securityStatus: 0.9,
+        isPlayerStructure: false,
+      },
+    ]);
+
+    const sess = dbMod.createSession({ name: 'Orca Ops Test', priceRegionId: 10000002 });
+    assert.equal(sess.orcaTaxRate, 10);
+    assert.deepEqual(sess.orcaTaxExcludedPilots, []);
+    assert.equal(sess.hasFrozenPrices, false);
+
+    dbMod.insertLootEntries(sess.id, 'test.txt', '/tmp/test.txt', [
+      {
+        id: 'e1',
+        timestamp: '2026.12.28 10:05:00',
+        characterName: 'Miner One',
+        itemName: 'Tritanium',
+        itemGroup: 'Mineral',
+        quantity: 100,
+      },
+    ]);
+
+    // Update Orca tax rate (values > 10 are clamped to 10% max) & excluded pilot
+    const clampedPatch = dbMod.updateSession(sess.id, {
+      orcaTaxRate: 15,
+      orcaTaxExcludedPilots: ['Booster Alt'],
+    });
+    assert.equal(clampedPatch?.orcaTaxRate, 10);
+    assert.deepEqual(clampedPatch?.orcaTaxExcludedPilots, ['Booster Alt']);
+
+    const patched = dbMod.updateSession(sess.id, { orcaTaxRate: 7.5 });
+    assert.equal(patched?.orcaTaxRate, 7.5);
+
+    // Archive session => freezes 500 ISK price
+    const archived = dbMod.updateSession(sess.id, { status: 'archived' });
+    assert.equal(archived?.status, 'archived');
+    assert.equal(archived?.hasFrozenPrices, true);
+
+    // Market price changes to 999 ISK
+    dbMod.saveOrderSnapshot(10000002, 34, t2, [
+      {
+        isBuy: true,
+        price: 999,
+        volumeRemain: 10_000,
+        locationId: 60003760,
+        systemId: 30000142,
+        securityStatus: 0.9,
+        isPlayerStructure: false,
+      },
+    ]);
+
+    // Unlock session => must STILL serve frozen 500 ISK price!
+    const unlocked = dbMod.updateSession(sess.id, { status: 'active' });
+    assert.equal(unlocked?.status, 'active');
+    assert.equal(unlocked?.hasFrozenPrices, true);
+    const detailWhileFrozen = dbMod.getSessionDetail(sess.id);
+    assert.equal(detailWhileFrozen?.prices['Tritanium']?.unitPrice, 500);
+
+    // Re-archiving without requesting live prices must keep the original 500 ISK frozen price
+    dbMod.updateSession(sess.id, { status: 'archived' });
+    assert.equal(dbMod.getSessionDetail(sess.id)?.prices['Tritanium']?.unitPrice, 500);
+
+    // Unlock again and explicitly clear frozen prices (simulating button request)
+    dbMod.updateSession(sess.id, { status: 'active' });
+    dbMod.clearSessionFrozenPrices(sess.id);
+    const detailAfterRefresh = dbMod.getSessionDetail(sess.id);
+    assert.equal(detailAfterRefresh?.session.hasFrozenPrices, false);
+    assert.equal(detailAfterRefresh?.prices['Tritanium']?.unitPrice, 999);
+  });
 });

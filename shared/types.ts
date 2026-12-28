@@ -47,9 +47,12 @@ export interface FleetSession {
   createdAt: string;
   startedAt: string;
   payoutRate: number;
+  orcaTaxRate: number;
+  orcaTaxExcludedPilots: string[];
   priceRegionId: number;
   status: 'active' | 'archived';
   frozenAt: string | null;
+  hasFrozenPrices: boolean;
   notes: string;
   compressedItems: string[];
   autoCompress: boolean;
@@ -226,6 +229,10 @@ export interface MarketItemDetail {
     lastFetchedAt: string | null;
   };
   marketDepth?: MarketDepthSummary;
+  syncMeta?: {
+    ordersFetchedAt: string | null;
+    historyFetchedAt: string | null;
+  };
 }
 
 export interface SyncEstimate {

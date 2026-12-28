@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   Download,
   ImageDown,
   Lock,
+  Percent,
   RefreshCw,
   Search,
   Trash2,
@@ -26,14 +28,26 @@ import { CryoCheckbox, CryoToggle } from './ModernControls.tsx';
 
 type FleetSubView = 'payout' | 'matrix' | 'raw';
 
+export type FleetSessionPatch = Partial<
+  Pick<
+    FleetSession,
+    | 'name'
+    | 'payoutRate'
+    | 'orcaTaxRate'
+    | 'orcaTaxExcludedPilots'
+    | 'priceRegionId'
+    | 'status'
+    | 'notes'
+    | 'compressedItems'
+    | 'autoCompress'
+  >
+> & { useLivePrices?: boolean };
+
 interface FleetViewProps {
   detail: SessionDetail | null;
   regions: RegionInfo[];
   syncRunning: boolean;
-  onUpdateSession: (
-    id: string,
-    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
-  ) => void;
+  onUpdateSession: (id: string, patch: FleetSessionPatch) => void;
   onRequestDelete: (session: FleetSession) => void;
   onResolveAndFetchPrices: (session: FleetSession) => void;
   onUploadFile: (sessionId: string, fileName: string, content: string) => void;
@@ -110,18 +124,50 @@ export function FleetView({
   const [titleDraft, setTitleDraft] = useState('');
   const [editingRate, setEditingRate] = useState(false);
   const [rateDraft, setRateDraft] = useState('');
+  const [orcaTaxDraft, setOrcaTaxDraft] = useState<number>(detail?.session.orcaTaxRate ?? 10);
+  const [showOrcaTaxBar, setShowOrcaTaxBar] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('cryo_fleet_show_orca_tax_bar') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const orcaDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [exportingImage, setExportingImage] = useState(false);
   const [excludedPilotItems, setExcludedPilotItems] = useState<Set<string>>(() => new Set());
   const [pilotCardInnerWidth, setPilotCardInnerWidth] = useState<number>(520);
   const pilotGridRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const toggleOrcaTaxBar = () => {
+    setShowOrcaTaxBar((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('cryo_fleet_show_orca_tax_bar', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const hubRegions = useMemo(() => regions.filter((r) => r.isHub), [regions]);
   const sessionId = detail?.session.id ?? null;
+  const sessionOrcaTaxRate = detail?.session.orcaTaxRate ?? 10;
 
   useEffect(() => {
     setExcludedPilotItems(new Set());
   }, [sessionId]);
+
+  useEffect(() => {
+    setOrcaTaxDraft(sessionOrcaTaxRate);
+  }, [sessionId, sessionOrcaTaxRate]);
+
+  useEffect(() => {
+    return () => {
+      if (orcaDebounceRef.current) clearTimeout(orcaDebounceRef.current);
+    };
+  }, []);
 
   // Track actual pilot card inner width so ISK values only compact to K/M/B when needed to prevent collision with Menge
   useEffect(() => {
@@ -142,6 +188,8 @@ export function FleetView({
     return () => ro.disconnect();
   }, [subView, detail?.entries.length]);
 
+  const effectiveOrcaTaxRate = Math.max(0, Math.min(10, Number.isFinite(orcaTaxDraft) ? orcaTaxDraft : 0));
+
   const computed = useMemo(() => {
     if (!detail) return null;
     return computeFleetPayouts(
@@ -151,8 +199,10 @@ export function FleetView({
       detail.compressedPrices ?? {},
       detail.session.compressedItems ?? [],
       Boolean(detail.session.autoCompress),
+      effectiveOrcaTaxRate,
+      detail.session.orcaTaxExcludedPilots ?? [],
     );
-  }, [detail]);
+  }, [detail, effectiveOrcaTaxRate]);
 
   const exportComputed = useMemo(() => {
     if (!detail) return null;
@@ -167,8 +217,10 @@ export function FleetView({
       detail.compressedPrices ?? {},
       detail.session.compressedItems ?? [],
       Boolean(detail.session.autoCompress),
+      effectiveOrcaTaxRate,
+      detail.session.orcaTaxExcludedPilots ?? [],
     );
-  }, [detail, computed, excludedPilotItems]);
+  }, [detail, computed, excludedPilotItems, effectiveOrcaTaxRate]);
 
   const allItemKeys = useMemo(() => {
     if (!computed) return [] as string[];
@@ -302,6 +354,27 @@ export function FleetView({
 
   const { session } = detail;
   const isFrozen = session.status === 'archived';
+  const orcaExcludedSet = new Set(session.orcaTaxExcludedPilots ?? []);
+  const formattedOrcaRate = Number.isInteger(effectiveOrcaTaxRate)
+    ? String(effectiveOrcaTaxRate)
+    : effectiveOrcaTaxRate.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+  const handleOrcaTaxSliderChange = (nextRate: number) => {
+    const clamped = Math.max(0, Math.min(10, Math.round(nextRate * 2) / 2));
+    setOrcaTaxDraft(clamped);
+    if (orcaDebounceRef.current) clearTimeout(orcaDebounceRef.current);
+    orcaDebounceRef.current = setTimeout(() => {
+      onUpdateSession(session.id, { orcaTaxRate: clamped });
+    }, 180);
+  };
+
+  const togglePilotOrcaTax = (characterName: string) => {
+    if (isFrozen) return;
+    const next = new Set(session.orcaTaxExcludedPilots ?? []);
+    if (next.has(characterName)) next.delete(characterName);
+    else next.add(characterName);
+    onUpdateSession(session.id, { orcaTaxExcludedPilots: Array.from(next) });
+  };
 
   const handleExportCsv = () => {
     if (!exportComputed || selectedItemCount === 0) return;
@@ -338,12 +411,18 @@ export function FleetView({
     if (!exportComputed || selectedItemCount === 0) return;
     setExportingImage(true);
     try {
+      const cleanPilots = exportComputed.pilots.map((p) => ({
+        ...p,
+        orcaTaxEnabled: false,
+        orcaTaxAmount: 0,
+        totalPayout: p.grossPayout,
+      }));
       await exportPayoutReportImage({
         session,
         fileCount: detail.sourceFiles.length,
-        pilots: exportComputed.pilots,
+        pilots: cleanPilots,
         summary: exportComputed.summary,
-        grandTotal: exportComputed.grandTotal,
+        grandTotal: exportComputed.grossGrandTotal,
       });
     } finally {
       setExportingImage(false);
@@ -570,7 +649,7 @@ export function FleetView({
           </div>
         </div>
 
-        {/* Frozen historical price banner */}
+        {/* Frozen historical price banner (archived / locked) */}
         {isFrozen && (
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#38bdf8]/35 bg-[#172554]/45 px-4 py-2.5 text-xs text-[#dbeafe] shadow-[0_0_20px_-8px_rgba(56,189,248,0.4)]">
             <div className="flex items-center gap-2">
@@ -584,10 +663,34 @@ export function FleetView({
             <button
               type="button"
               onClick={() => onUpdateSession(session.id, { status: 'active' })}
+              title="Session entsperren – eingefrorene Preise bleiben erhalten, bis du Preise manuell über den Button neu abrufst"
               className="flex items-center gap-1.5 rounded-lg border border-[#38bdf8]/40 bg-[#172554] px-2.5 py-1 text-[11px] font-semibold text-[#dbeafe] shadow-[0_0_14px_-4px_rgba(56,189,248,0.45)] transition-all hover:border-[#38bdf8]/65 hover:bg-[#1e3a8a] hover:text-white whitespace-nowrap"
             >
               <Unlock className="h-3 w-3" />
-              <span>Entsperren & live berechnen</span>
+              <span>Entsperren (Preise behalten)</span>
+            </button>
+          </div>
+        )}
+
+        {/* Unlocked session still using frozen snapshot prices until user explicitly requests live prices */}
+        {!isFrozen && session.hasFrozenPrices && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#fbbf24]/35 bg-[#451a03]/35 px-4 py-2.5 text-xs text-[#fef3c7]">
+            <div className="flex items-center gap-2">
+              <Lock className="h-3.5 w-3.5 shrink-0 text-[#fbbf24]" />
+              <span>
+                <strong className="font-semibold text-[#fef3c7]">Eingefrorene Preise aktiv</strong>
+                {session.frozenAt ? ` (Stand: ${formatDateTime(session.frozenAt)})` : ''}.
+                {' '}Aktuelle Marktpreise werden erst geladen, wenn du sie über den Button anfragst.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={syncRunning}
+              onClick={() => onResolveAndFetchPrices(session)}
+              className="flex items-center gap-1.5 rounded-lg border border-[#fbbf24]/45 bg-[#451a03]/90 px-2.5 py-1 text-[11px] font-semibold text-[#fef3c7] transition-all hover:bg-[#78350f]/90 disabled:opacity-45 whitespace-nowrap"
+            >
+              <RefreshCw className={`h-3 w-3 ${syncRunning ? 'animate-spin' : ''}`} />
+              <span>Aktuelle ESI-Preise anfragen</span>
             </button>
           </div>
         )}
@@ -631,80 +734,159 @@ export function FleetView({
           <>
             {/* Settings & Export Selection Bar above Pilots */}
             {allPilotNames.length > 0 && (
-              <div className="mt-6 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.06] bg-[#12151b]/70 px-4 py-2.5 text-xs">
-                <div className="flex flex-wrap items-center gap-4">
-                  <span className="font-mono text-[11px] tracking-[0.06em] text-[#98a2b3] tabular-nums">
-                    Export-Auswahl:{' '}
-                    <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
-                      {selectedPilotCount} / {allPilotNames.length}
-                    </span>{' '}
-                    Piloten ·{' '}
-                    <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
-                      {selectedItemCount} / {allItemKeys.length}
-                    </span>{' '}
-                    Items
-                  </span>
-                  <div className="flex items-center gap-3 border-l border-white/[0.08] pl-4">
-                    <button
-                      type="button"
-                      onClick={selectAllItems}
-                      disabled={allSelected}
-                      className="font-medium text-[#93c5fd] transition-colors hover:text-[#bfdbfe] disabled:cursor-default disabled:text-[#667085]"
+              <div className="mt-6 flex flex-col gap-3 rounded-xl border border-white/[0.06] bg-[#12151b]/70 px-4 py-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <span className="font-mono text-[11px] tracking-[0.06em] text-[#98a2b3] tabular-nums">
+                      Export-Auswahl:{' '}
+                      <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
+                        {selectedPilotCount} / {allPilotNames.length}
+                      </span>{' '}
+                      Piloten ·{' '}
+                      <span className={selectedItemCount > 0 ? 'font-semibold text-[#f3f5f8]' : 'font-semibold text-[#fcd34d]'}>
+                        {selectedItemCount} / {allItemKeys.length}
+                      </span>{' '}
+                      Items
+                    </span>
+                    <div className="flex items-center gap-3 border-l border-white/[0.08] pl-4">
+                      <button
+                        type="button"
+                        onClick={selectAllItems}
+                        disabled={allSelected}
+                        className="font-medium text-[#93c5fd] transition-colors hover:text-[#bfdbfe] disabled:cursor-default disabled:text-[#667085]"
+                      >
+                        Alle
+                      </button>
+                      <button
+                        type="button"
+                        onClick={selectNoItems}
+                        disabled={selectedItemCount === 0}
+                        className="font-medium text-[#98a2b3] transition-colors hover:text-[#f3f5f8] disabled:cursor-default disabled:text-[#667085]"
+                      >
+                        Keine
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-4">
+                    <div
+                      className={`flex items-center gap-2.5 select-none ${
+                        isFrozen ? 'cursor-not-allowed opacity-50' : ''
+                      }`}
+                      title={
+                        isFrozen
+                          ? 'Session ist eingefroren – erst entsperren'
+                          : 'Verwendet automatisch den Compressed-Preis für alle Items, die in EVE komprimiert werden können (ignoriert Batch Compressed)'
+                      }
                     >
-                      Alle
-                    </button>
-                    <button
-                      type="button"
-                      onClick={selectNoItems}
-                      disabled={selectedItemCount === 0}
-                      className="font-medium text-[#98a2b3] transition-colors hover:text-[#f3f5f8] disabled:cursor-default disabled:text-[#667085]"
-                    >
-                      Keine
-                    </button>
+                      <CryoToggle
+                        checked={Boolean(session.autoCompress)}
+                        disabled={isFrozen}
+                        tone="glow"
+                        onChange={() =>
+                          onUpdateSession(session.id, { autoCompress: !session.autoCompress })
+                        }
+                        ariaLabel="Compressed-Preise für alle komprimierbaren Items umschalten"
+                      />
+                      <button
+                        type="button"
+                        disabled={isFrozen}
+                        onClick={() =>
+                          onUpdateSession(session.id, { autoCompress: !session.autoCompress })
+                        }
+                        className={`flex items-center gap-1.5 text-left transition-colors ${
+                          isFrozen
+                            ? 'cursor-not-allowed text-[#98a2b3]'
+                            : session.autoCompress
+                              ? 'cursor-pointer font-medium text-[#e0f2fe] drop-shadow-[0_0_8px_rgba(125,211,252,0.35)]'
+                              : 'cursor-pointer font-medium text-[#d5d9e0] hover:text-white'
+                        }`}
+                      >
+                        <span>Compressed (alle komprimierbaren Items)</span>
+                        {session.autoCompress && compressedItemTypeCount > 0 && (
+                          <span className="font-mono text-[10px] text-[#7dd3fc] tabular-nums">
+                            ({compressedItemTypeCount} aktiv)
+                          </span>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="border-l border-white/[0.08] pl-4">
+                      <button
+                        type="button"
+                        onClick={toggleOrcaTaxBar}
+                        aria-expanded={showOrcaTaxBar}
+                        title={
+                          showOrcaTaxBar
+                            ? 'Orca-Tax-Regler & Boost-Info ausblenden'
+                            : 'Orca-Tax-Regler & Boost-Info einblenden'
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap ${
+                          showOrcaTaxBar
+                            ? 'border-[#38bdf8]/45 bg-[#172554]/85 text-[#dbeafe] shadow-[0_0_14px_-4px_rgba(56,189,248,0.45)]'
+                            : 'border-white/[0.08] bg-[#0e1116] text-[#98a2b3] hover:border-[#38bdf8]/40 hover:text-[#e0f2fe]'
+                        }`}
+                      >
+                        <Percent className="h-3.5 w-3.5 text-[#38bdf8]" />
+                        <span>Orca-Tax</span>
+                        {effectiveOrcaTaxRate > 0 && (
+                          <span className="font-mono text-[11px] text-[#7dd3fc] tabular-nums">
+                            {formattedOrcaRate} %
+                          </span>
+                        )}
+                        <ChevronDown
+                          className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                            showOrcaTaxBar ? 'rotate-180 text-[#7dd3fc]' : 'text-[#667085]'
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                <div
-                  className={`flex items-center gap-2.5 select-none ${
-                    isFrozen ? 'cursor-not-allowed opacity-50' : ''
-                  }`}
-                  title={
-                    isFrozen
-                      ? 'Session ist eingefroren – erst entsperren'
-                      : 'Verwendet automatisch den Compressed-Preis für alle Items, die in EVE komprimiert werden können (ignoriert Batch Compressed)'
-                  }
-                >
-                  <CryoToggle
-                    checked={Boolean(session.autoCompress)}
-                    disabled={isFrozen}
-                    tone="glow"
-                    onChange={() =>
-                      onUpdateSession(session.id, { autoCompress: !session.autoCompress })
-                    }
-                    ariaLabel="Compressed-Preise für alle komprimierbaren Items umschalten"
-                  />
-                  <button
-                    type="button"
-                    disabled={isFrozen}
-                    onClick={() =>
-                      onUpdateSession(session.id, { autoCompress: !session.autoCompress })
-                    }
-                    className={`flex items-center gap-1.5 text-left transition-colors ${
-                      isFrozen
-                        ? 'cursor-not-allowed text-[#98a2b3]'
-                        : session.autoCompress
-                          ? 'cursor-pointer font-medium text-[#e0f2fe] drop-shadow-[0_0_8px_rgba(125,211,252,0.35)]'
-                          : 'cursor-pointer font-medium text-[#d5d9e0] hover:text-white'
-                    }`}
-                  >
-                    <span>Compressed (alle komprimierbaren Items)</span>
-                    {session.autoCompress && compressedItemTypeCount > 0 && (
-                      <span className="font-mono text-[10px] text-[#7dd3fc] tabular-nums">
-                        ({compressedItemTypeCount} aktiv)
+                {/* Collapsible Orca Boost Tax Slider & Automatic Boost Earnings */}
+                {showOrcaTaxBar && (
+                  <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.06] pt-2.5">
+                    <div
+                      className={`flex flex-wrap items-center gap-3 ${isFrozen ? 'opacity-55' : ''}`}
+                      title={
+                        isFrozen
+                          ? 'Session ist eingefroren – erst entsperren'
+                          : 'Interne Berechnung: zieht den eingestellten Orca-Tax-Prozentsatz (0–10 %) von der Auszahlungssumme aktiver Piloten als Boost-Anteil ab (nicht im Export enthalten)'
+                      }
+                    >
+                      <span className="flex items-center gap-1.5 font-medium text-[#dbeafe]">
+                        <Percent className="h-3.5 w-3.5 text-[#38bdf8]" />
+                        <span>Orca-Tax (Boost):</span>
                       </span>
-                    )}
-                  </button>
-                </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={10}
+                        step={0.5}
+                        disabled={isFrozen}
+                        value={Math.min(10, effectiveOrcaTaxRate)}
+                        onChange={(e) => handleOrcaTaxSliderChange(Number(e.target.value))}
+                        aria-label="Orca-Tax Prozentsatz"
+                        className="h-1.5 w-36 cursor-pointer accent-[#38bdf8] disabled:cursor-not-allowed"
+                      />
+                      <span className="min-w-[48px] rounded-md border border-[#38bdf8]/40 bg-[#172554]/80 px-2 py-0.5 text-center font-mono text-xs font-semibold text-[#e0f2fe] tabular-nums shadow-[0_0_12px_-4px_rgba(56,189,248,0.4)]">
+                        {formattedOrcaRate} %
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
+                      <span className="text-[#98a2b3]">Dein Orca-Boost-Anteil:</span>
+                      <span
+                        className={`font-semibold ${
+                          (exportComputed ?? computed).totalOrcaTax > 0 ? 'text-[#7dd3fc]' : 'text-[#667085]'
+                        }`}
+                      >
+                        +{formatIsk((exportComputed ?? computed).totalOrcaTax)}
+                      </span>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -718,14 +900,20 @@ export function FleetView({
                 const isPilotActive = pilotSelectedCount > 0;
 
                 // Compute pilot's displayed payout from checked items only
-                let selectedPilotPayout = 0;
+                let selectedPilotGross = 0;
                 let selectedHasMissingPrice = false;
                 for (const item of pilot.items) {
                   const key = getPilotItemKey(pilot.characterName, item.itemName);
                   if (excludedPilotItems.has(key)) continue;
-                  if (item.totalPayout != null) selectedPilotPayout += item.totalPayout;
+                  if (item.totalPayout != null) selectedPilotGross += item.totalPayout;
                   else selectedHasMissingPrice = true;
                 }
+                const pilotOrcaTaxOn = !orcaExcludedSet.has(pilot.characterName);
+                const showPilotOrcaInfo = pilotOrcaTaxOn && effectiveOrcaTaxRate > 0;
+                const selectedPilotOrcaTax = showPilotOrcaInfo
+                  ? selectedPilotGross * (effectiveOrcaTaxRate / 100)
+                  : 0;
+                const selectedPilotPayout = selectedPilotGross - selectedPilotOrcaTax;
 
                 // Determine column widths for this pilot card so Wert only abbreviates to K/M/B when it would otherwise collide with Menge
                 const maxQtyWidth = pilot.items.reduce(
@@ -747,12 +935,12 @@ export function FleetView({
                 const fullPilotTotalText =
                   !isPilotActive
                     ? formatIsk(0)
-                    : selectedHasMissingPrice && selectedPilotPayout === 0
+                    : selectedHasMissingPrice && selectedPilotGross === 0
                       ? '—'
                       : formatIsk(selectedPilotPayout);
                 const shouldCompactPilotTotal =
                   isPilotActive &&
-                  !(selectedHasMissingPrice && selectedPilotPayout === 0) &&
+                  !(selectedHasMissingPrice && selectedPilotGross === 0) &&
                   measureTextPx(fullPilotTotalText, PILOT_TOTAL_FONT) > pilotCardInnerWidth - 130;
                 const displayedPilotTotal = shouldCompactPilotTotal
                   ? formatIskCompactWithUnit(selectedPilotPayout)
@@ -778,18 +966,42 @@ export function FleetView({
                       </h2>
                     </div>
                     <div className="flex flex-col items-end justify-between self-stretch gap-2">
-                      <label
-                        className="flex cursor-pointer items-center gap-2 font-mono text-[10px] tracking-[0.1em] text-[#98a2b3] uppercase select-none transition-colors hover:text-[#f3f5f8]"
-                        title={isPilotActive ? `Alle Items von ${pilot.characterName} abwählen` : `Alle Items von ${pilot.characterName} auswählen`}
-                      >
-                        <span>Export</span>
-                        <CryoCheckbox
-                          checked={isAllPilotSelected}
-                          indeterminate={isPartialPilotSelected}
-                          onChange={() => togglePilot(pilot.characterName)}
-                          ariaLabel={`Alle Items von ${pilot.characterName} für Export auswählen`}
-                        />
-                      </label>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          type="button"
+                          disabled={isFrozen}
+                          onClick={() => togglePilotOrcaTax(pilot.characterName)}
+                          title={
+                            isFrozen
+                              ? 'Session ist eingefroren – erst entsperren'
+                              : pilotOrcaTaxOn
+                                ? `Orca-Tax (${formattedOrcaRate} %) bei ${pilot.characterName} ausschalten & Info ausblenden`
+                                : `Orca-Tax (${formattedOrcaRate} %) bei ${pilot.characterName} einschalten & Info anzeigen`
+                          }
+                          className={`flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-[0.06em] uppercase transition-all disabled:cursor-not-allowed disabled:opacity-45 ${
+                            pilotOrcaTaxOn && effectiveOrcaTaxRate > 0
+                              ? 'border-[#38bdf8]/45 bg-[#172554]/85 text-[#dbeafe] shadow-[0_0_10px_-3px_rgba(56,189,248,0.45)] hover:border-[#38bdf8]/70 hover:bg-[#1e3a8a]'
+                              : 'border-white/[0.1] bg-[#0e1116] text-[#667085] hover:border-white/[0.2] hover:text-[#98a2b3]'
+                          }`}
+                        >
+                          <Percent className="h-2.5 w-2.5" />
+                          <span>
+                            Orca-Tax {pilotOrcaTaxOn && effectiveOrcaTaxRate > 0 ? `${formattedOrcaRate}%` : 'Aus'}
+                          </span>
+                        </button>
+                        <label
+                          className="flex cursor-pointer items-center gap-2 font-mono text-[10px] tracking-[0.1em] text-[#98a2b3] uppercase select-none transition-colors hover:text-[#f3f5f8]"
+                          title={isPilotActive ? `Alle Items von ${pilot.characterName} abwählen` : `Alle Items von ${pilot.characterName} auswählen`}
+                        >
+                          <span>Export</span>
+                          <CryoCheckbox
+                            checked={isAllPilotSelected}
+                            indeterminate={isPartialPilotSelected}
+                            onChange={() => togglePilot(pilot.characterName)}
+                            ariaLabel={`Alle Items von ${pilot.characterName} für Export auswählen`}
+                          />
+                        </label>
+                      </div>
                       <div className="font-mono text-[11px] tracking-[0.1em] text-[#98a2b3] uppercase tabular-nums whitespace-nowrap">
                         {isPartialPilotSelected
                           ? `${String(pilotSelectedCount).padStart(2, '0')} / ${String(pilot.items.length).padStart(2, '0')} Items`
@@ -878,18 +1090,32 @@ export function FleetView({
                     </table>
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-white/[0.07] pt-3.5">
-                    <span className="font-mono text-[11px] font-semibold tracking-[0.12em] text-[#d5d9e0] uppercase">
-                      Auszahlung
-                    </span>
-                    <span
-                      title={shouldCompactPilotTotal ? fullPilotTotalText : undefined}
-                      className={`font-mono text-lg font-bold tracking-tight tabular-nums whitespace-nowrap ${
-                        isPilotActive ? 'text-[#86efac]' : 'text-[#667085]'
-                      }`}
-                    >
-                      {displayedPilotTotal}
-                    </span>
+                  <div className="mt-4 space-y-1.5 border-t border-white/[0.07] pt-3.5">
+                    {showPilotOrcaInfo && isPilotActive && selectedPilotGross > 0 && (
+                      <>
+                        <div className="flex items-center justify-between gap-3 font-mono text-[11px] text-[#98a2b3] tabular-nums">
+                          <span>Zwischensumme</span>
+                          <span>{formatIsk(selectedPilotGross)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 font-mono text-[11px] text-[#7dd3fc] tabular-nums">
+                          <span>Orca-Tax (−{formattedOrcaRate} %)</span>
+                          <span>−{formatIsk(selectedPilotOrcaTax)}</span>
+                        </div>
+                      </>
+                    )}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-mono text-[11px] font-semibold tracking-[0.12em] text-[#d5d9e0] uppercase">
+                        Auszahlung
+                      </span>
+                      <span
+                        title={shouldCompactPilotTotal ? fullPilotTotalText : undefined}
+                        className={`font-mono text-lg font-bold tracking-tight tabular-nums whitespace-nowrap ${
+                          isPilotActive ? 'text-[#86efac]' : 'text-[#667085]'
+                        }`}
+                      >
+                        {displayedPilotTotal}
+                      </span>
+                    </div>
                   </div>
                 </article>
                 );
@@ -954,13 +1180,37 @@ export function FleetView({
                 </table>
               </div>
 
-              <div className="mt-4 flex items-center justify-between border-t border-white/[0.07] pt-4">
-                <span className="font-mono text-xs font-semibold tracking-[0.12em] text-[#d5d9e0] uppercase">
-                  Gesamtauszahlung
-                </span>
-                <span className="font-mono text-xl font-bold tracking-tight text-[#86efac] tabular-nums">
-                  {formatIsk((exportComputed ?? computed).grandTotal)}
-                </span>
+              <div className="mt-4 space-y-2 border-t border-white/[0.07] pt-4">
+                {effectiveOrcaTaxRate > 0 && (exportComputed ?? computed).totalOrcaTax > 0 && (
+                  <>
+                    <div className="flex items-center justify-between text-xs text-[#98a2b3]">
+                      <span className="font-mono uppercase tracking-[0.1em]">Zwischensumme (Loot)</span>
+                      <span className="font-mono tabular-nums text-[#d5d9e0]">
+                        {formatIsk((exportComputed ?? computed).grossGrandTotal)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-[#bae6fd]">
+                      <span className="font-mono uppercase tracking-[0.1em]">
+                        Orca-Tax Boost-Anteil ({formattedOrcaRate} % ·{' '}
+                        {(exportComputed ?? computed).pilots.filter((p) => p.orcaTaxEnabled && p.orcaTaxAmount > 0).length}/
+                        {(exportComputed ?? computed).pilots.length} Piloten)
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums text-[#7dd3fc]">
+                        +{formatIsk((exportComputed ?? computed).totalOrcaTax)}
+                      </span>
+                    </div>
+                  </>
+                )}
+                <div className="flex items-center justify-between pt-1">
+                  <span className="font-mono text-xs font-semibold tracking-[0.12em] text-[#d5d9e0] uppercase">
+                    {effectiveOrcaTaxRate > 0 && (exportComputed ?? computed).totalOrcaTax > 0
+                      ? 'Gesamtauszahlung (Piloten)'
+                      : 'Gesamtauszahlung'}
+                  </span>
+                  <span className="font-mono text-xl font-bold tracking-tight text-[#86efac] tabular-nums">
+                    {formatIsk((exportComputed ?? computed).grandTotal)}
+                  </span>
+                </div>
               </div>
             </section>
           </>

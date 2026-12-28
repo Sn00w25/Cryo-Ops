@@ -13,7 +13,7 @@ import type {
 } from '../shared/types.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopNav, type ActiveTab } from './components/TopNav.tsx';
-import { FleetView } from './components/FleetView.tsx';
+import { FleetView, type FleetSessionPatch } from './components/FleetView.tsx';
 import { MarketView } from './components/MarketView.tsx';
 import { ScannerView } from './components/ScannerView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
@@ -70,6 +70,7 @@ const DEFAULT_SCANNER_JOB: ScannerJobStatus = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('fleet');
+  const [scannerMounted, setScannerMounted] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [watcher, setWatcher] = useState<WatcherStatus | null>(null);
   const [regions, setRegions] = useState<RegionInfo[]>([]);
@@ -168,6 +169,10 @@ export default function App() {
     void loadBootstrap();
   }, [loadBootstrap]);
 
+  useEffect(() => {
+    if (activeTab === 'scanner') setScannerMounted(true);
+  }, [activeTab]);
+
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -234,19 +239,18 @@ export default function App() {
     }
   };
 
-  const handleUpdateSession = async (
-    id: string,
-    patch: Partial<Pick<FleetSession, 'name' | 'payoutRate' | 'priceRegionId' | 'status' | 'notes' | 'compressedItems' | 'autoCompress'>>,
-  ) => {
+  const handleUpdateSession = async (id: string, patch: FleetSessionPatch) => {
     const res = await fetch(`/api/sessions/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
     if (res.ok) {
+      const updatedJson = (await res.json().catch(() => null)) as { session?: FleetSession } | null;
+      const updatedSession = updatedJson?.session;
       await fetchSessions();
       await fetchSessionDetail(id);
-      if (patch.autoCompress === true) {
+      if (patch.autoCompress === true && !updatedSession?.hasFrozenPrices) {
         // Resolve real "Compressed <Item>" ESI IDs so all compressible items are detected automatically
         void fetch(`/api/sessions/${id}/resolve-esi`, { method: 'POST' })
           .then((r) => (r.ok ? r.json() : null))
@@ -256,7 +260,12 @@ export default function App() {
           .catch(() => {});
       }
       if (patch.status === 'active') {
-        notify('info', 'Session entsperrt – es werden wieder Live-Preise verwendet.');
+        notify(
+          'info',
+          updatedSession?.hasFrozenPrices
+            ? 'Session entsperrt – eingefrorene Preise bleiben erhalten, bis du Preise über den Button anfragst.'
+            : 'Session entsperrt.',
+        );
       } else if (patch.status === 'archived') {
         notify('success', 'Session abgeschlossen und Preise eingefroren.');
       }
@@ -336,8 +345,12 @@ export default function App() {
 
   const handleResolveAndFetchPrices = async (session: FleetSession) => {
     try {
-      notify('info', 'Löse Charakter- & Item-IDs über ESI auf…');
-      const res = await fetch(`/api/sessions/${session.id}/resolve-esi`, { method: 'POST' });
+      notify('info', 'Löse Charakter- & Item-IDs über ESI auf und lade aktuelle Preise…');
+      const res = await fetch(`/api/sessions/${session.id}/resolve-esi`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshPrices: true }),
+      });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? 'ESI-Auflösung fehlgeschlagen');
 
@@ -460,7 +473,7 @@ export default function App() {
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <ErrorBoundary>
-            {activeTab === 'fleet' ? (
+            {activeTab === 'fleet' && (
               <FleetView
                 detail={sessionDetail}
                 regions={regions}
@@ -473,7 +486,8 @@ export default function App() {
                 onResolveAndFetchPrices={(s) => void handleResolveAndFetchPrices(s)}
                 onUploadFile={(sid, fn, content) => void handleUploadFile(sid, fn, content)}
               />
-            ) : activeTab === 'market' ? (
+            )}
+            {activeTab === 'market' && (
               <MarketView
                 regions={regions}
                 defaultRegionId={settings?.defaultRegionId ?? 10000002}
@@ -494,27 +508,37 @@ export default function App() {
                 onRegionsUpdated={setRegions}
                 externalSelection={marketExternalSelection}
               />
-            ) : (
-              <ScannerView
-                regions={regions}
-                defaultRegionId={settings?.defaultRegionId ?? 10000002}
-                excludeFlags={
-                  settings?.excludeFlags ?? {
-                    nullsec: false,
-                    lowsec: false,
-                    highsec: false,
-                    npcStations: false,
-                    playerStations: false,
-                  }
+            )}
+            {scannerMounted && (
+              <div
+                className={
+                  activeTab === 'scanner'
+                    ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+                    : 'hidden'
                 }
-                scannerJob={scannerJob}
-                onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
-                onOpenItemInMarket={(typeId, regionId) => {
-                  setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
-                  setActiveTab('market');
-                }}
-                onNotify={notify}
-              />
+              >
+                <ScannerView
+                  isActive={activeTab === 'scanner'}
+                  regions={regions}
+                  defaultRegionId={settings?.defaultRegionId ?? 10000002}
+                  excludeFlags={
+                    settings?.excludeFlags ?? {
+                      nullsec: false,
+                      lowsec: false,
+                      highsec: false,
+                      npcStations: false,
+                      playerStations: false,
+                    }
+                  }
+                  scannerJob={scannerJob}
+                  onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
+                  onOpenItemInMarket={(typeId, regionId) => {
+                    setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
+                    setActiveTab('market');
+                  }}
+                  onNotify={notify}
+                />
+              </div>
             )}
           </ErrorBoundary>
         </main>

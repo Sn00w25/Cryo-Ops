@@ -45,6 +45,7 @@ type ArbitrageScope = 'all_scanned' | 'region_pair' | 'intra_region';
 type ArbitrageMode = 'instant' | 'listing';
 
 interface ScannerViewProps {
+  isActive?: boolean;
   regions: RegionInfo[];
   defaultRegionId: number;
   excludeFlags: ExcludeFlags;
@@ -55,6 +56,137 @@ interface ScannerViewProps {
 }
 
 const FEE_STORAGE_KEY = 'cryo_ops_scanner_fees';
+const SCANNER_STATE_STORAGE_KEY = 'cryo_ops_scanner_state_v1';
+
+interface StoredScannerState {
+  subTab: ScannerTab;
+  selectedHubIds: number[];
+  extraScanRegionId: number;
+  liqRegionId: number;
+  liqGroupId: number | null;
+  liqDays: ScannerDays;
+  liqBand: ScannerBandKey;
+  liqMinIskM: string;
+  liqMinMargin: string;
+  liqMaxTurnover: string;
+  liqSort: 'isk' | 'margin' | 'turnover' | 'liquidity';
+  shortRegionId: number;
+  shortRefRegionId: number | null;
+  shortGroupId: number | null;
+  shortDays: ScannerDays;
+  shortBand: ScannerBandKey;
+  shortMaxTurnover: string;
+  shortMinDailyVol: string;
+  shortIncludeStockouts: boolean;
+  shortSort: 'isk' | 'turnover' | 'import' | 'premium';
+  arbMode: ArbitrageMode;
+  arbScope: ArbitrageScope;
+  arbBuyRegionId: number;
+  arbSellRegionId: number;
+  arbGroupId: number | null;
+  arbMaxJumps: string;
+  arbRouteFlag: RouteFlag;
+  arbMinProfitM: string;
+  arbMinMargin: string;
+  arbSort: 'profit' | 'margin' | 'jumps' | 'capital';
+}
+
+function readStoredScannerState(defaultRegionId: number): StoredScannerState {
+  const defaults: StoredScannerState = {
+    subTab: 'liquidity',
+    selectedHubIds: [10000002, 10000043],
+    extraScanRegionId: defaultRegionId,
+    liqRegionId: defaultRegionId,
+    liqGroupId: null,
+    liqDays: 14,
+    liqBand: 'pct5',
+    liqMinIskM: '5',
+    liqMinMargin: '2',
+    liqMaxTurnover: '7',
+    liqSort: 'isk',
+    shortRegionId: 10000043,
+    shortRefRegionId: 10000002,
+    shortGroupId: null,
+    shortDays: 14,
+    shortBand: 'pct5',
+    shortMaxTurnover: '1.5',
+    shortMinDailyVol: '5',
+    shortIncludeStockouts: true,
+    shortSort: 'isk',
+    arbMode: 'instant',
+    arbScope: 'all_scanned',
+    arbBuyRegionId: 10000002,
+    arbSellRegionId: 10000043,
+    arbGroupId: null,
+    arbMaxJumps: '25',
+    arbRouteFlag: 'secure',
+    arbMinProfitM: '1',
+    arbMinMargin: '5',
+    arbSort: 'profit',
+  };
+  try {
+    const raw = localStorage.getItem(SCANNER_STATE_STORAGE_KEY);
+    if (!raw) return defaults;
+    const p = JSON.parse(raw) as Partial<StoredScannerState>;
+    const validSubTab = p.subTab === 'liquidity' || p.subTab === 'shortage' || p.subTab === 'arbitrage' ? p.subTab : defaults.subTab;
+    const validBand = (b: unknown, fb: ScannerBandKey): ScannerBandKey =>
+      b === 'pct2' || b === 'pct5' || b === 'pct10' || b === 'all' ? b : fb;
+    const validDays = (d: unknown, fb: ScannerDays): ScannerDays => (d === 7 || d === 14 ? d : fb);
+    const validPosInt = (v: unknown, fb: number): number =>
+      typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : fb;
+    const validOptPosInt = (v: unknown, fb: number | null): number | null =>
+      v === null ? null : typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : fb;
+    return {
+      subTab: validSubTab,
+      selectedHubIds: Array.isArray(p.selectedHubIds)
+        ? p.selectedHubIds.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0)
+        : defaults.selectedHubIds,
+      extraScanRegionId: validPosInt(p.extraScanRegionId, defaults.extraScanRegionId),
+      liqRegionId: validPosInt(p.liqRegionId, defaults.liqRegionId),
+      liqGroupId: validOptPosInt(p.liqGroupId, defaults.liqGroupId),
+      liqDays: validDays(p.liqDays, defaults.liqDays),
+      liqBand: validBand(p.liqBand, defaults.liqBand),
+      liqMinIskM: typeof p.liqMinIskM === 'string' ? p.liqMinIskM : defaults.liqMinIskM,
+      liqMinMargin: typeof p.liqMinMargin === 'string' ? p.liqMinMargin : defaults.liqMinMargin,
+      liqMaxTurnover: typeof p.liqMaxTurnover === 'string' ? p.liqMaxTurnover : defaults.liqMaxTurnover,
+      liqSort:
+        p.liqSort === 'isk' || p.liqSort === 'margin' || p.liqSort === 'turnover' || p.liqSort === 'liquidity'
+          ? p.liqSort
+          : defaults.liqSort,
+      shortRegionId: validPosInt(p.shortRegionId, defaults.shortRegionId),
+      shortRefRegionId: validOptPosInt(p.shortRefRegionId, defaults.shortRefRegionId),
+      shortGroupId: validOptPosInt(p.shortGroupId, defaults.shortGroupId),
+      shortDays: validDays(p.shortDays, defaults.shortDays),
+      shortBand: validBand(p.shortBand, defaults.shortBand),
+      shortMaxTurnover: typeof p.shortMaxTurnover === 'string' ? p.shortMaxTurnover : defaults.shortMaxTurnover,
+      shortMinDailyVol: typeof p.shortMinDailyVol === 'string' ? p.shortMinDailyVol : defaults.shortMinDailyVol,
+      shortIncludeStockouts:
+        typeof p.shortIncludeStockouts === 'boolean' ? p.shortIncludeStockouts : defaults.shortIncludeStockouts,
+      shortSort:
+        p.shortSort === 'isk' || p.shortSort === 'turnover' || p.shortSort === 'import' || p.shortSort === 'premium'
+          ? p.shortSort
+          : defaults.shortSort,
+      arbMode: p.arbMode === 'instant' || p.arbMode === 'listing' ? p.arbMode : defaults.arbMode,
+      arbScope:
+        p.arbScope === 'all_scanned' || p.arbScope === 'region_pair' || p.arbScope === 'intra_region'
+          ? p.arbScope
+          : defaults.arbScope,
+      arbBuyRegionId: validPosInt(p.arbBuyRegionId, defaults.arbBuyRegionId),
+      arbSellRegionId: validPosInt(p.arbSellRegionId, defaults.arbSellRegionId),
+      arbGroupId: validOptPosInt(p.arbGroupId, defaults.arbGroupId),
+      arbMaxJumps: typeof p.arbMaxJumps === 'string' ? p.arbMaxJumps : defaults.arbMaxJumps,
+      arbRouteFlag: p.arbRouteFlag === 'secure' || p.arbRouteFlag === 'shortest' ? p.arbRouteFlag : defaults.arbRouteFlag,
+      arbMinProfitM: typeof p.arbMinProfitM === 'string' ? p.arbMinProfitM : defaults.arbMinProfitM,
+      arbMinMargin: typeof p.arbMinMargin === 'string' ? p.arbMinMargin : defaults.arbMinMargin,
+      arbSort:
+        p.arbSort === 'profit' || p.arbSort === 'margin' || p.arbSort === 'jumps' || p.arbSort === 'capital'
+          ? p.arbSort
+          : defaults.arbSort,
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 const EXCLUDE_LABELS: Array<{ key: keyof ExcludeFlags; label: string }> = [
   { key: 'nullsec', label: 'Nullsec' },
@@ -125,6 +257,7 @@ const AMBER_ACTIVE_PILL =
   'border-[#fbbf24]/50 bg-[#451a03]/85 text-[#fef3c7] shadow-[0_0_14px_-4px_rgba(251,191,36,0.4),inset_0_1px_0_rgba(253,230,138,0.15)]';
 
 export function ScannerView({
+  isActive = true,
   regions,
   defaultRegionId,
   excludeFlags,
@@ -133,14 +266,15 @@ export function ScannerView({
   onOpenItemInMarket,
   onNotify,
 }: ScannerViewProps) {
-  const [subTab, setSubTab] = useState<ScannerTab>('liquidity');
+  const initialMask = useMemo(() => readStoredScannerState(defaultRegionId), [defaultRegionId]);
+  const [subTab, setSubTab] = useState<ScannerTab>(initialMask.subTab);
   const [budget, setBudget] = useState<EsiBudgetStatus>(scannerJob.budget);
   const [regionScans, setRegionScans] = useState<ScannerRegionScanInfo[]>([]);
   const [groups, setGroups] = useState<MarketGroup[]>([]);
 
   // Hub selection for bulk order scans
-  const [selectedHubIds, setSelectedHubIds] = useState<number[]>([10000002, 10000043]);
-  const [extraScanRegionId, setExtraScanRegionId] = useState<number>(defaultRegionId);
+  const [selectedHubIds, setSelectedHubIds] = useState<number[]>(initialMask.selectedHubIds);
+  const [extraScanRegionId, setExtraScanRegionId] = useState<number>(initialMask.extraScanRegionId);
 
   // Configurable fees (Sales Tax & Broker Fee)
   const storedFees = useMemo(() => readStoredFees(), []);
@@ -165,14 +299,14 @@ export function ScannerView({
   }, [parsedFees]);
 
   // Liquidity scanner state
-  const [liqRegionId, setLiqRegionId] = useState<number>(defaultRegionId);
-  const [liqGroupId, setLiqGroupId] = useState<number | null>(null);
-  const [liqDays, setLiqDays] = useState<ScannerDays>(14);
-  const [liqBand, setLiqBand] = useState<ScannerBandKey>('pct5');
-  const [liqMinIskM, setLiqMinIskM] = useState<string>('5');
-  const [liqMinMargin, setLiqMinMargin] = useState<string>('2');
-  const [liqMaxTurnover, setLiqMaxTurnover] = useState<string>('7');
-  const [liqSort, setLiqSort] = useState<'isk' | 'margin' | 'turnover' | 'liquidity'>('isk');
+  const [liqRegionId, setLiqRegionId] = useState<number>(initialMask.liqRegionId);
+  const [liqGroupId, setLiqGroupId] = useState<number | null>(initialMask.liqGroupId);
+  const [liqDays, setLiqDays] = useState<ScannerDays>(initialMask.liqDays);
+  const [liqBand, setLiqBand] = useState<ScannerBandKey>(initialMask.liqBand);
+  const [liqMinIskM, setLiqMinIskM] = useState<string>(initialMask.liqMinIskM);
+  const [liqMinMargin, setLiqMinMargin] = useState<string>(initialMask.liqMinMargin);
+  const [liqMaxTurnover, setLiqMaxTurnover] = useState<string>(initialMask.liqMaxTurnover);
+  const [liqSort, setLiqSort] = useState<'isk' | 'margin' | 'turnover' | 'liquidity'>(initialMask.liqSort);
   const [liqLoading, setLiqLoading] = useState(false);
   const [liqResults, setLiqResults] = useState<LiquidityScanResult[]>([]);
   const [liqMeta, setLiqMeta] = useState<{
@@ -183,15 +317,15 @@ export function ScannerView({
   } | null>(null);
 
   // Shortage scanner state
-  const [shortRegionId, setShortRegionId] = useState<number>(10000043); // Amarr default for regional import discovery
-  const [shortRefRegionId, setShortRefRegionId] = useState<number | null>(10000002); // Jita reference
-  const [shortGroupId, setShortGroupId] = useState<number | null>(null);
-  const [shortDays, setShortDays] = useState<ScannerDays>(14);
-  const [shortBand, setShortBand] = useState<ScannerBandKey>('pct5');
-  const [shortMaxTurnover, setShortMaxTurnover] = useState<string>('1.5');
-  const [shortMinDailyVol, setShortMinDailyVol] = useState<string>('5');
-  const [shortIncludeStockouts, setShortIncludeStockouts] = useState<boolean>(true);
-  const [shortSort, setShortSort] = useState<'isk' | 'turnover' | 'import' | 'premium'>('isk');
+  const [shortRegionId, setShortRegionId] = useState<number>(initialMask.shortRegionId);
+  const [shortRefRegionId, setShortRefRegionId] = useState<number | null>(initialMask.shortRefRegionId);
+  const [shortGroupId, setShortGroupId] = useState<number | null>(initialMask.shortGroupId);
+  const [shortDays, setShortDays] = useState<ScannerDays>(initialMask.shortDays);
+  const [shortBand, setShortBand] = useState<ScannerBandKey>(initialMask.shortBand);
+  const [shortMaxTurnover, setShortMaxTurnover] = useState<string>(initialMask.shortMaxTurnover);
+  const [shortMinDailyVol, setShortMinDailyVol] = useState<string>(initialMask.shortMinDailyVol);
+  const [shortIncludeStockouts, setShortIncludeStockouts] = useState<boolean>(initialMask.shortIncludeStockouts);
+  const [shortSort, setShortSort] = useState<'isk' | 'turnover' | 'import' | 'premium'>(initialMask.shortSort);
   const [shortLoading, setShortLoading] = useState(false);
   const [shortResults, setShortResults] = useState<ShortageScanResult[]>([]);
   const [shortMeta, setShortMeta] = useState<{
@@ -202,16 +336,16 @@ export function ScannerView({
   } | null>(null);
 
   // Arbitrage scanner state
-  const [arbMode, setArbMode] = useState<ArbitrageMode>('instant');
-  const [arbScope, setArbScope] = useState<ArbitrageScope>('all_scanned');
-  const [arbBuyRegionId, setArbBuyRegionId] = useState<number>(10000002);
-  const [arbSellRegionId, setArbSellRegionId] = useState<number>(10000043);
-  const [arbGroupId, setArbGroupId] = useState<number | null>(null);
-  const [arbMaxJumps, setArbMaxJumps] = useState<string>('25');
-  const [arbRouteFlag, setArbRouteFlag] = useState<RouteFlag>('secure');
-  const [arbMinProfitM, setArbMinProfitM] = useState<string>('1');
-  const [arbMinMargin, setArbMinMargin] = useState<string>('5');
-  const [arbSort, setArbSort] = useState<'profit' | 'margin' | 'jumps' | 'capital'>('profit');
+  const [arbMode, setArbMode] = useState<ArbitrageMode>(initialMask.arbMode);
+  const [arbScope, setArbScope] = useState<ArbitrageScope>(initialMask.arbScope);
+  const [arbBuyRegionId, setArbBuyRegionId] = useState<number>(initialMask.arbBuyRegionId);
+  const [arbSellRegionId, setArbSellRegionId] = useState<number>(initialMask.arbSellRegionId);
+  const [arbGroupId, setArbGroupId] = useState<number | null>(initialMask.arbGroupId);
+  const [arbMaxJumps, setArbMaxJumps] = useState<string>(initialMask.arbMaxJumps);
+  const [arbRouteFlag, setArbRouteFlag] = useState<RouteFlag>(initialMask.arbRouteFlag);
+  const [arbMinProfitM, setArbMinProfitM] = useState<string>(initialMask.arbMinProfitM);
+  const [arbMinMargin, setArbMinMargin] = useState<string>(initialMask.arbMinMargin);
+  const [arbSort, setArbSort] = useState<'profit' | 'margin' | 'jumps' | 'capital'>(initialMask.arbSort);
   const [arbLoading, setArbLoading] = useState(false);
   const [arbResults, setArbResults] = useState<ArbitrageScanResult[]>([]);
   const [arbMeta, setArbMeta] = useState<{
@@ -219,6 +353,78 @@ export function ScannerView({
     remainingUncachedRoutes: number;
     routesResolved: number;
   } | null>(null);
+
+  // Persist active scanner mask & filters so reopening always restores the last view
+  useEffect(() => {
+    const payload: StoredScannerState = {
+      subTab,
+      selectedHubIds,
+      extraScanRegionId,
+      liqRegionId,
+      liqGroupId,
+      liqDays,
+      liqBand,
+      liqMinIskM,
+      liqMinMargin,
+      liqMaxTurnover,
+      liqSort,
+      shortRegionId,
+      shortRefRegionId,
+      shortGroupId,
+      shortDays,
+      shortBand,
+      shortMaxTurnover,
+      shortMinDailyVol,
+      shortIncludeStockouts,
+      shortSort,
+      arbMode,
+      arbScope,
+      arbBuyRegionId,
+      arbSellRegionId,
+      arbGroupId,
+      arbMaxJumps,
+      arbRouteFlag,
+      arbMinProfitM,
+      arbMinMargin,
+      arbSort,
+    };
+    try {
+      localStorage.setItem(SCANNER_STATE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    subTab,
+    selectedHubIds,
+    extraScanRegionId,
+    liqRegionId,
+    liqGroupId,
+    liqDays,
+    liqBand,
+    liqMinIskM,
+    liqMinMargin,
+    liqMaxTurnover,
+    liqSort,
+    shortRegionId,
+    shortRefRegionId,
+    shortGroupId,
+    shortDays,
+    shortBand,
+    shortMaxTurnover,
+    shortMinDailyVol,
+    shortIncludeStockouts,
+    shortSort,
+    arbMode,
+    arbScope,
+    arbBuyRegionId,
+    arbSellRegionId,
+    arbGroupId,
+    arbMaxJumps,
+    arbRouteFlag,
+    arbMinProfitM,
+    arbMinMargin,
+    arbSort,
+  ]);
 
   const hubScans = useMemo(() => regionScans.filter((s) => s.isHub), [regionScans]);
   const topGroups = useMemo(() => {
@@ -262,14 +468,16 @@ export function ScannerView({
       .catch(() => {});
   }, [loadScannerStatus]);
 
-  // Refresh ticket budget cleanly every 10s while browser tab is visible
+  // Refresh ticket budget cleanly every 10s while scanner tab and browser tab are visible
   useEffect(() => {
+    if (!isActive) return;
+    void loadScannerStatus();
     const iv = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void loadScannerStatus();
     }, 10_000);
     return () => clearInterval(iv);
-  }, [loadScannerStatus]);
+  }, [isActive, loadScannerStatus]);
 
   const liqAbortRef = useRef<AbortController | null>(null);
   const shortAbortRef = useRef<AbortController | null>(null);
@@ -461,13 +669,15 @@ export function ScannerView({
     prevRunningRef.current = scannerJob.running;
   }, [scannerJob.running, subTab, loadScannerStatus, runLiquidityScan, runShortageScan, runArbitrageScan]);
 
-  // Run initial local scan once on first mount
+  // Run initial local scan once on first mount for the restored sub-tab
   const didInitRef = useRef(false);
   useEffect(() => {
     if (didInitRef.current) return;
     didInitRef.current = true;
-    void runLiquidityScan();
-  }, [runLiquidityScan]);
+    if (subTab === 'shortage') void runShortageScan();
+    else if (subTab === 'arbitrage') void runArbitrageScan(false);
+    else void runLiquidityScan();
+  }, [subTab, runLiquidityScan, runShortageScan, runArbitrageScan]);
 
   const handleBulkScanRegions = async (regionIds: number[], force = false) => {
     if (regionIds.length === 0) {

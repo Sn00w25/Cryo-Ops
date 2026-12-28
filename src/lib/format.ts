@@ -174,6 +174,9 @@ export interface PilotPayoutCard {
   characterName: string;
   characterId: number | null;
   items: PilotOreLine[];
+  grossPayout: number;
+  orcaTaxEnabled: boolean;
+  orcaTaxAmount: number;
   totalPayout: number;
   hasMissingPrice: boolean;
 }
@@ -265,13 +268,20 @@ export function computeFleetPayouts(
   compressedPrices: Record<string, SessionItemPrice> = {},
   _compressedItems: string[] = [],
   autoCompress = false,
+  orcaTaxRate = 0,
+  orcaTaxExcludedPilots: string[] = [],
 ): {
   pilots: PilotPayoutCard[];
   summary: SummaryOreRow[];
+  grossGrandTotal: number;
+  totalOrcaTax: number;
   grandTotal: number;
   missingPriceItems: string[];
 } {
   const factor = payoutRate / 100;
+  const clampedOrcaRate = Math.max(0, Math.min(10, Number.isFinite(orcaTaxRate) ? orcaTaxRate : 0));
+  const orcaFactor = clampedOrcaRate / 100;
+  const orcaExcludedSet = new Set(orcaTaxExcludedPilots);
 
   const pickPrice = (_characterName: string, itemName: string) => {
     const canComp = canUseCompressedPrice(itemName);
@@ -384,11 +394,18 @@ export function computeFleetPayouts(
             priceItemName: picked.priceItemName,
           };
         });
+      const grossPayout = totalPayout;
+      const orcaTaxEnabled = !orcaExcludedSet.has(characterName);
+      const orcaTaxAmount = orcaTaxEnabled && orcaFactor > 0 ? grossPayout * orcaFactor : 0;
+      const netPayout = grossPayout - orcaTaxAmount;
       return {
         characterName,
         characterId: data.characterId,
         items,
-        totalPayout,
+        grossPayout,
+        orcaTaxEnabled,
+        orcaTaxAmount,
+        totalPayout: netPayout,
         hasMissingPrice,
       };
     });
@@ -397,10 +414,14 @@ export function computeFleetPayouts(
     a.itemName.localeCompare(b.itemName, 'de'),
   );
 
-  const grandTotal = summary.reduce((acc, r) => acc + (r.totalPayout ?? 0), 0);
+  const grossGrandTotal = pilots.reduce((acc, p) => acc + p.grossPayout, 0);
+  const totalOrcaTax = pilots.reduce((acc, p) => acc + p.orcaTaxAmount, 0);
+  const grandTotal = grossGrandTotal - totalOrcaTax;
   return {
     pilots,
     summary,
+    grossGrandTotal,
+    totalOrcaTax,
     grandTotal,
     missingPriceItems: Array.from(missingSet),
   };
