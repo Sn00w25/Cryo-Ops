@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, BarChart3, Radar } from 'lucide-react';
 import type {
   AppSettings,
   ExcludeFlags,
@@ -16,6 +17,7 @@ import { TopNav, type ActiveTab } from './components/TopNav.tsx';
 import { FleetView, type FleetSessionPatch } from './components/FleetView.tsx';
 import { MarketView } from './components/MarketView.tsx';
 import { ScannerView } from './components/ScannerView.tsx';
+import { RefineryView } from './components/RefineryView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
 import { CryoCheckbox } from './components/ModernControls.tsx';
@@ -90,8 +92,16 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [marketAdvancedMode, setMarketAdvancedMode] = useState(false);
+  const [marketSubView, setMarketSubView] = useState<'portal' | 'scanner'>('portal');
   const [shutdownConfirmOpen, setShutdownConfirmOpen] = useState(false);
   const [appShutDown, setAppShutDown] = useState(false);
+
+  const handleSetMarketAdvancedMode = useCallback((next: boolean) => {
+    setMarketAdvancedMode(next);
+    if (!next) {
+      setMarketSubView('portal');
+    }
+  }, []);
 
   const notify = useCallback((level: ToastItem['level'], message: string) => {
     const id = Date.now() + Math.random();
@@ -170,8 +180,10 @@ export default function App() {
   }, [loadBootstrap]);
 
   useEffect(() => {
-    if (activeTab === 'scanner') setScannerMounted(true);
-  }, [activeTab]);
+    if (activeTab === 'market' && marketAdvancedMode && marketSubView === 'scanner') {
+      setScannerMounted(true);
+    }
+  }, [activeTab, marketAdvancedMode, marketSubView]);
 
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   useEffect(() => {
@@ -487,7 +499,7 @@ export default function App() {
                 onUploadFile={(sid, fn, content) => void handleUploadFile(sid, fn, content)}
               />
             )}
-            {activeTab === 'market' && (
+            {activeTab === 'market' && !(marketAdvancedMode && marketSubView === 'scanner') && (
               <MarketView
                 regions={regions}
                 defaultRegionId={settings?.defaultRegionId ?? 10000002}
@@ -502,7 +514,8 @@ export default function App() {
                 }
                 syncStatus={syncStatus}
                 advancedMode={marketAdvancedMode}
-                onSetAdvancedMode={setMarketAdvancedMode}
+                onSetAdvancedMode={handleSetMarketAdvancedMode}
+                onOpenScanner={() => setMarketSubView('scanner')}
                 onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
                 onNotify={notify}
                 onRegionsUpdated={setRegions}
@@ -512,13 +525,39 @@ export default function App() {
             {scannerMounted && (
               <div
                 className={
-                  activeTab === 'scanner'
+                  activeTab === 'market' && marketAdvancedMode && marketSubView === 'scanner'
                     ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
                     : 'hidden'
                 }
               >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] bg-[#0a0c10]/80 px-8 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-[#98a2b3]">
+                    <Radar className="h-3.5 w-3.5 text-[#fbbf24]" />
+                    <span>Markt & Preise</span>
+                    <span className="text-[#667085]">/</span>
+                    <span className="text-[#fef3c7]">Erweiterte Optionen · Market Scanner</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMarketSubView('portal')}
+                      className="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#171b22] px-3 py-1 text-xs font-medium text-[#e2e8f0] transition-colors hover:border-[#4ade80]/50 hover:text-[#dcfce7] whitespace-nowrap"
+                    >
+                      <BarChart3 className="h-3.5 w-3.5 text-[#4ade80]" />
+                      <span>Zurück zu Markt & Preise</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetMarketAdvancedMode(false)}
+                      className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46]/85 px-3 py-1 text-xs font-medium text-[#dcfce7] transition-colors hover:bg-[#047857] whitespace-nowrap"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      <span>Standard-Ansicht</span>
+                    </button>
+                  </div>
+                </div>
                 <ScannerView
-                  isActive={activeTab === 'scanner'}
+                  isActive={activeTab === 'market' && marketAdvancedMode && marketSubView === 'scanner'}
                   regions={regions}
                   defaultRegionId={settings?.defaultRegionId ?? 10000002}
                   excludeFlags={
@@ -534,11 +573,22 @@ export default function App() {
                   onUpdateExcludeFlags={(flags) => void handleUpdateExcludeFlags(flags)}
                   onOpenItemInMarket={(typeId, regionId) => {
                     setMarketExternalSelection({ typeId, regionId, seq: Date.now() });
+                    setMarketSubView('portal');
                     setActiveTab('market');
                   }}
                   onNotify={notify}
                 />
               </div>
+            )}
+            {activeTab === 'refinery' && (
+              <RefineryView
+                regions={regions}
+                defaultRegionId={settings?.defaultRegionId ?? 10000002}
+                sessions={sessions}
+                activeSessionId={activeSessionId}
+                syncStatus={syncStatus}
+                onNotify={notify}
+              />
             )}
           </ErrorBoundary>
         </main>

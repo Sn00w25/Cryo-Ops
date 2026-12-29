@@ -1634,6 +1634,118 @@ export function enrichMarketItem(
   )[0];
 }
 
+export interface RefineryDbPriceQuote {
+  name: string;
+  typeId: number | null;
+  buyMax: number | null;
+  sellMin: number | null;
+  avg5d: number | null;
+  avg30d: number | null;
+  latestAvg: number | null;
+  lastSnapshotAt: string | null;
+  lastHistoryDate: string | null;
+}
+
+export function getRefineryMarketPrices(params: {
+  items: Array<{ name: string; typeId?: number | null }>;
+  regionId: number;
+  excludeFlags: ExcludeFlags;
+}): Record<string, RefineryDbPriceQuote> {
+  const db = getDb();
+  const dedup = new Map<string, { name: string; typeId: number | null }>();
+  for (const it of params.items) {
+    const clean = it.name.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    const tid = typeof it.typeId === 'number' && Number.isInteger(it.typeId) && it.typeId > 0 ? it.typeId : null;
+    if (!dedup.has(lower)) {
+      dedup.set(lower, { name: clean, typeId: tid });
+    } else if (tid != null && dedup.get(lower)!.typeId == null) {
+      dedup.get(lower)!.typeId = tid;
+    }
+  }
+  if (dedup.size === 0) return {};
+
+  const lowerNames = Array.from(dedup.keys());
+  const placeholders = lowerNames.map(() => '?').join(',');
+  const dbRows = db
+    .prepare(`
+      SELECT t.type_id, t.name, t.market_group_id, g.name AS group_name
+      FROM item_types t
+      LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
+      WHERE LOWER(t.name) IN (${placeholders})
+    `)
+    .all(...lowerNames) as Array<{
+    type_id: number;
+    name: string;
+    market_group_id: number | null;
+    group_name: string | null;
+  }>;
+
+  const matchedByLower = new Map<
+    string,
+    { type_id: number; name: string; market_group_id: number | null; group_name: string | null }
+  >();
+  for (const r of dbRows) {
+    matchedByLower.set(r.name.toLowerCase(), r);
+  }
+
+  // Also include entries that have a known static typeId even if not yet present in item_types
+  const batchInput: Array<{
+    type_id: number;
+    name: string;
+    market_group_id: number | null;
+    group_name: string | null;
+  }> = [];
+  const seenTypeIds = new Set<number>();
+
+  for (const [lower, req] of dedup.entries()) {
+    const existing = matchedByLower.get(lower);
+    if (existing) {
+      if (!seenTypeIds.has(existing.type_id)) {
+        seenTypeIds.add(existing.type_id);
+        batchInput.push(existing);
+      }
+    } else if (req.typeId != null && !seenTypeIds.has(req.typeId)) {
+      seenTypeIds.add(req.typeId);
+      batchInput.push({
+        type_id: req.typeId,
+        name: req.name,
+        market_group_id: null,
+        group_name: null,
+      });
+    }
+  }
+
+  const enriched =
+    batchInput.length > 0
+      ? enrichMarketItemsBatch(batchInput, params.regionId, params.excludeFlags)
+      : [];
+  const enrichedByTypeId = new Map<number, MarketItem>();
+  for (const item of enriched) {
+    enrichedByTypeId.set(item.typeId, item);
+  }
+
+  const result: Record<string, RefineryDbPriceQuote> = {};
+  for (const [lower, req] of dedup.entries()) {
+    const dbMatch = matchedByLower.get(lower);
+    const resolvedTypeId = dbMatch?.type_id ?? req.typeId ?? null;
+    const item = resolvedTypeId != null ? enrichedByTypeId.get(resolvedTypeId) : undefined;
+    result[lower] = {
+      name: req.name,
+      typeId: resolvedTypeId,
+      buyMax: item?.buyMax ?? null,
+      sellMin: item?.sellMin ?? null,
+      avg5d: item?.avg5d ?? null,
+      avg30d: item?.avg30d ?? null,
+      latestAvg: item?.latestAvg ?? null,
+      lastSnapshotAt: item?.lastSnapshotAt ?? null,
+      lastHistoryDate: item?.lastHistoryDate ?? null,
+    };
+  }
+  return result;
+}
+
 function getLiveDailyHistoryPoints(regionId: number, typeId: number): PriceHistoryPoint[] {
   const db = getDb();
   const cutoff = new Date();

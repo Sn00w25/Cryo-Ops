@@ -1,7 +1,7 @@
-import { ArrowDownToLine, BarChart3, Layers, Power, Radar } from 'lucide-react';
+import { ArrowDownToLine, BarChart3, Factory, Layers, Power } from 'lucide-react';
 import type { UpdateStatus, WatcherStatus } from '../../shared/types.ts';
 
-export type ActiveTab = 'fleet' | 'market' | 'scanner';
+export type ActiveTab = 'fleet' | 'market' | 'refinery';
 
 interface TopNavProps {
   activeTab: ActiveTab;
@@ -69,15 +69,15 @@ export function TopNav({
           </button>
           <button
             type="button"
-            onClick={() => onSelectTab('scanner')}
+            onClick={() => onSelectTab('refinery')}
             className={`flex items-center gap-2 rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-all duration-150 whitespace-nowrap ${
-              activeTab === 'scanner'
+              activeTab === 'refinery'
                 ? 'border-[#fbbf24]/45 bg-[#451a03]/90 text-[#fef3c7] shadow-[0_0_18px_-4px_rgba(251,191,36,0.45),inset_0_1px_0_0_rgba(253,230,138,0.18)]'
                 : 'border-transparent text-[#98a2b3] hover:bg-white/[0.04] hover:text-[#f3f5f8]'
             }`}
           >
-            <Radar className={`h-4 w-4 shrink-0 ${activeTab === 'scanner' ? 'text-[#fbbf24] drop-shadow-[0_0_6px_rgba(251,191,36,0.68)]' : ''}`} />
-            <span>Market Scanner</span>
+            <Factory className={`h-4 w-4 shrink-0 ${activeTab === 'refinery' ? 'text-[#fbbf24] drop-shadow-[0_0_6px_rgba(251,191,36,0.68)]' : ''}`} />
+            <span>Refinery Calculator</span>
           </button>
         </nav>
       </div>

@@ -10,6 +10,7 @@ import {
   Info,
   MapPin,
   Minus,
+  Radar,
   RefreshCw,
   Search,
   Settings,
@@ -73,6 +74,7 @@ interface MarketViewProps {
   syncStatus: SyncJobStatus;
   advancedMode: boolean;
   onSetAdvancedMode: (value: boolean) => void;
+  onOpenScanner?: () => void;
   onUpdateExcludeFlags: (flags: ExcludeFlags) => void;
   onNotify: (level: 'info' | 'success' | 'warn' | 'error', message: string) => void;
   onRegionsUpdated: (regions: RegionInfo[]) => void;
@@ -231,6 +233,7 @@ export function MarketView({
   syncStatus,
   advancedMode,
   onSetAdvancedMode,
+  onOpenScanner,
   onUpdateExcludeFlags,
   onNotify,
   onRegionsUpdated,
@@ -964,15 +967,28 @@ export function MarketView({
             </strong>
           </span>
           {advancedMode ? (
-            <button
-              type="button"
-              onClick={() => onSetAdvancedMode(false)}
-              title="Zurück zur Standard-Ansicht"
-              className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46]/85 px-3 py-1.5 font-sans text-xs font-medium text-[#dcfce7] shadow-[0_0_16px_-4px_rgba(34,197,94,0.48)] transition-all hover:bg-[#047857] whitespace-nowrap"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              <span>Standard-Ansicht</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {onOpenScanner && (
+                <button
+                  type="button"
+                  onClick={onOpenScanner}
+                  title="Market Scanner (Liquidity, Shortage & Arbitrage) öffnen"
+                  className="flex items-center gap-1.5 rounded-lg border border-[#fbbf24]/45 bg-[#451a03]/85 px-3 py-1.5 font-sans text-xs font-medium text-[#fef3c7] shadow-[0_0_16px_-4px_rgba(251,191,36,0.42)] transition-all hover:border-[#fbbf24]/70 hover:bg-[#78350f]/80 whitespace-nowrap"
+                >
+                  <Radar className="h-3.5 w-3.5 text-[#fbbf24]" />
+                  <span>Market Scanner</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onSetAdvancedMode(false)}
+                title="Zurück zur Standard-Ansicht"
+                className="flex items-center gap-1.5 rounded-lg border border-[#4ade80]/45 bg-[#065f46]/85 px-3 py-1.5 font-sans text-xs font-medium text-[#dcfce7] shadow-[0_0_16px_-4px_rgba(34,197,94,0.48)] transition-all hover:bg-[#047857] whitespace-nowrap"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Standard-Ansicht</span>
+              </button>
+            </div>
           ) : (
             <button
               type="button"

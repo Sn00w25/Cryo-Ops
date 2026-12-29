@@ -22,6 +22,7 @@ import {
   getItemPriceHistory,
   getItemSnapshots,
   getMarketItemById,
+  getRefineryMarketPrices,
   getRegionPriceQuotes,
   getRegions,
   getScannerCandidateTypeIds,
@@ -38,6 +39,7 @@ import {
   setUpdateToken,
   updateSession,
   updateSettings,
+  upsertItemTypes,
   upsertRegionPriceQuote,
 } from './server/db.ts';
 import {
@@ -58,6 +60,7 @@ import {
   getScannerJobStatus,
   getSyncStatus,
   loadMarketGroupDetails,
+  resolveNamesViaEsi,
   resolveOrderStations,
   resolveScannerArbitrageMetadata,
   resolveSessionEntities,
@@ -769,6 +772,135 @@ async function startServer(): Promise<void> {
   app.post('/api/market/sync/abort', (_req, res) => {
     abortActiveSync();
     res.json({ ok: true, status: getSyncStatus() });
+  });
+
+  // ============================================================================
+  // Refinery Calculator Price Lookup & Live ESI Sync
+  // ============================================================================
+
+  app.post('/api/refinery/prices', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const regionId =
+      body.regionId !== undefined && body.regionId !== ''
+        ? parsePositiveInt(body.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    const rawItems = Array.isArray(body.items) ? body.items.slice(0, 250) : [];
+    const items = rawItems
+      .map((entry) => {
+        if (typeof entry === 'string') {
+          return { name: entry.trim().slice(0, 140), typeId: null as number | null };
+        }
+        if (entry && typeof entry === 'object') {
+          const obj = entry as Record<string, unknown>;
+          const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 140) : '';
+          const tid = parsePositiveInt(obj.typeId);
+          return { name, typeId: tid };
+        }
+        return { name: '', typeId: null as number | null };
+      })
+      .filter((it) => it.name.length > 0);
+
+    const excludeFlags = getSettings().excludeFlags;
+    const quotes = getRefineryMarketPrices({ items, regionId, excludeFlags });
+    res.json({ regionId, quotes });
+  });
+
+  app.post('/api/refinery/sync-prices', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const regionId =
+      body.regionId !== undefined && body.regionId !== ''
+        ? parsePositiveInt(body.regionId)
+        : getSettings().defaultRegionId;
+    if (regionId === null) {
+      res.status(400).json({ error: 'Ungültige Region-ID.' });
+      return;
+    }
+    if (getSyncStatus().running) {
+      res.status(409).json({ error: 'Es läuft bereits ein ESI-Preisabruf.' });
+      return;
+    }
+    const rawItems = Array.isArray(body.items) ? body.items.slice(0, 250) : [];
+    const parsedItems = rawItems
+      .map((entry) => {
+        if (typeof entry === 'string') {
+          return { name: entry.trim().slice(0, 140), typeId: null as number | null };
+        }
+        if (entry && typeof entry === 'object') {
+          const obj = entry as Record<string, unknown>;
+          const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 140) : '';
+          const tid = parsePositiveInt(obj.typeId);
+          return { name, typeId: tid };
+        }
+        return { name: '', typeId: null as number | null };
+      })
+      .filter((it) => it.name.length > 0);
+
+    if (parsedItems.length === 0) {
+      res.status(400).json({ error: 'Keine Items für den Preisabruf angegeben.' });
+      return;
+    }
+
+    try {
+      const existingQuotes = getRefineryMarketPrices({
+        items: parsedItems,
+        regionId,
+        excludeFlags: getSettings().excludeFlags,
+      });
+
+      const unresolvedNames: string[] = [];
+      const typeIdSet = new Set<number>();
+      for (const it of parsedItems) {
+        const lower = it.name.toLowerCase();
+        const tid = existingQuotes[lower]?.typeId ?? it.typeId ?? null;
+        if (tid != null) {
+          typeIdSet.add(tid);
+        } else {
+          unresolvedNames.push(it.name);
+        }
+      }
+
+      if (unresolvedNames.length > 0) {
+        const resolved = await resolveNamesViaEsi(Array.from(new Set(unresolvedNames)));
+        if (resolved.inventoryTypes.length > 0) {
+          upsertItemTypes(
+            resolved.inventoryTypes.map((t) => ({
+              typeId: t.id,
+              name: t.name,
+            })),
+          );
+          for (const t of resolved.inventoryTypes) {
+            typeIdSet.add(t.id);
+          }
+        }
+      }
+
+      const typeIds = Array.from(typeIdSet);
+      if (typeIds.length === 0) {
+        res.status(404).json({ error: 'Keine passenden ESI-Item-IDs gefunden.' });
+        return;
+      }
+
+      runPriceSync({
+        regionId,
+        typeIds,
+        includeHistory: true,
+        includeOrders: true,
+        forceHistory: false,
+      }).catch(() => {});
+
+      res.status(202).json({
+        status: getSyncStatus(),
+        resolvedCount: typeIds.length,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'ESI-Auflösung fehlgeschlagen.',
+      });
+    }
   });
 
   // ============================================================================

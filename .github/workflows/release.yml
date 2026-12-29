@@ -6,9 +6,19 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Release-Version (z. B. v1.0.0 oder v1.1.0)'
+      bump:
+        description: 'Automatische Versions-Erhöhung (basiert auf der letzten Version)'
         required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: 'Eigene Version (optional, überschreibt Auto-Erhöhung – z. B. 1.2.0)'
+        required: false
+        default: ''
         type: string
       notes:
         description: 'Kurze Beschreibung der Änderungen (optional)'
@@ -26,26 +36,123 @@ jobs:
       NODE_PORTABLE_VERSION: '22.14.0'
 
     steps:
-      - name: Repository auschecken
+      - name: Repository auschecken (inkl. Tags)
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Release-Tag bestimmen und prüfen
+      - name: Nächste Versionsnummer automatisch berechnen & synchronisieren
         id: meta
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+          INPUT_CUSTOM_VERSION: ${{ github.event.inputs.custom_version }}
+          BRANCH_NAME: ${{ github.ref_name }}
         run: |
-          $raw = if ($env:EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { $env:GITHUB_REF_NAME }
-          $raw = ($raw ?? '').Trim() -replace '^[vV]', ''
-          if ($raw -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
-            Write-Error "Ungültige Version: $raw (erwartet z. B. v1.0.0)"
-            exit 1
+          function Parse-SemVer([string]$v) {
+            $clean = ($v ?? '').Trim() -replace '^[vV]', ''
+            if ($clean -match '^([0-9]+)\.([0-9]+)\.([0-9]+)$') {
+              return [PSCustomObject]@{
+                Major = [int]$Matches[1]
+                Minor = [int]$Matches[2]
+                Patch = [int]$Matches[3]
+                Text  = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+              }
+            }
+            return $null
           }
+
+          function Compare-SemVer($a, $b) {
+            if ($a.Major -ne $b.Major) { return $a.Major.CompareTo($b.Major) }
+            if ($a.Minor -ne $b.Minor) { return $a.Minor.CompareTo($b.Minor) }
+            return $a.Patch.CompareTo($b.Patch)
+          }
+
+          $targetSha = $env:GITHUB_SHA
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $raw = ($env:GITHUB_REF_NAME ?? '').Trim() -replace '^[vV]', ''
+            if ($raw -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+              Write-Error "Ungültiger Tag: $env:GITHUB_REF_NAME (erwartet z. B. v1.0.0)"
+              exit 1
+            }
+          } else {
+            $custom = ($env:INPUT_CUSTOM_VERSION ?? '').Trim() -replace '^[vV]', ''
+            if ($custom) {
+              if ($custom -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+                Write-Error "Ungültige eigene Version: $custom (erwartet z. B. 1.2.0)"
+                exit 1
+              }
+              $raw = $custom
+            } else {
+              # Höchste vorhandene SemVer aus allen Git-Tags und version.json ermitteln
+              $best = Parse-SemVer '1.0.0'
+              if (Test-Path 'version.json') {
+                $vj = Get-Content 'version.json' -Raw | ConvertFrom-Json
+                $parsedFile = Parse-SemVer $vj.version
+                if ($parsedFile -and (Compare-SemVer $parsedFile $best) -gt 0) {
+                  $best = $parsedFile
+                }
+              }
+              $tags = git tag --list 'v*'
+              foreach ($t in $tags) {
+                $parsedTag = Parse-SemVer $t
+                if ($parsedTag -and (Compare-SemVer $parsedTag $best) -gt 0) {
+                  $best = $parsedTag
+                }
+              }
+
+              $bump = if ($env:INPUT_BUMP) { $env:INPUT_BUMP.Trim().ToLowerInvariant() } else { 'patch' }
+              switch ($bump) {
+                'major' { $major = $best.Major + 1; $minor = 0; $patch = 0 }
+                'minor' { $major = $best.Major; $minor = $best.Minor + 1; $patch = 0 }
+                default { $major = $best.Major; $minor = $best.Minor; $patch = $best.Patch + 1 }
+              }
+              $raw = "$major.$minor.$patch"
+              Write-Host "Letzte Version: v$($best.Text) -> Neue Version ($bump): v$raw"
+            }
+
+            # version.json und package.json auf die neue Version aktualisieren
+            if (Test-Path 'version.json') {
+              $vjContent = Get-Content 'version.json' -Raw
+              $vjUpdated = [regex]::Replace($vjContent, '("version"\s*:\s*")[^"]+(")', "`${1}$raw`${2}", 1)
+              [System.IO.File]::WriteAllText((Join-Path $PWD 'version.json'), $vjUpdated, [System.Text.UTF8Encoding]::new($false))
+            }
+            if (Test-Path 'package.json') {
+              $pjContent = Get-Content 'package.json' -Raw
+              $pjUpdated = [regex]::Replace($pjContent, '("version"\s*:\s*")[^"]+(")', "`${1}$raw`${2}", 1)
+              [System.IO.File]::WriteAllText((Join-Path $PWD 'package.json'), $pjUpdated, [System.Text.UTF8Encoding]::new($false))
+            }
+
+            # Versions-Update sauber zurück auf den Branch committen (ohne CI-Endlosschleife)
+            $dirty = git status --porcelain version.json package.json
+            if ($dirty) {
+              git config user.name 'github-actions[bot]'
+              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+              git add version.json package.json
+              git commit -m "chore(release): v$raw [skip ci]"
+              if ($LASTEXITCODE -eq 0) {
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                git push origin "HEAD:$env:BRANCH_NAME"
+                $pushExit = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
+                if ($pushExit -eq 0) {
+                  $targetSha = (git rev-parse HEAD).Trim()
+                  Write-Host "Versions-Commit v$raw erfolgreich auf $env:BRANCH_NAME gepusht ($targetSha)."
+                } else {
+                  Write-Warning "Versions-Commit konnte nicht auf $env:BRANCH_NAME gepusht werden (Branch-Schutz aktiv?). Release wird trotzdem mit v$raw gebaut."
+                }
+              }
+            }
+          }
+
           $asmBase = ($raw -split '-')[0]
           "version=$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=v$raw" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "asm_version=$asmBase.0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "target_sha=$targetSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Node.js 22 einrichten
         uses: actions/setup-node@v5
@@ -154,6 +261,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
           CUSTOM_NOTES: ${{ github.event.inputs.notes }}
         run: |
           $notesLines = @(
@@ -195,7 +303,7 @@ jobs:
             gh release create $env:TAG `
               release-assets/Cryo-Ops-Windows-Portable.zip `
               release-assets/Cryo-Ops-Update.zip `
-              --target $env:GITHUB_SHA `
+              --target $env:TARGET_SHA `
               --title "Cryo Ops $env:TAG" `
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
