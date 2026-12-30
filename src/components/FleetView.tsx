@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
+  Clock,
   Download,
   ImageDown,
   Lock,
@@ -35,6 +37,7 @@ export type FleetSessionPatch = Partial<
     | 'payoutRate'
     | 'orcaTaxRate'
     | 'orcaTaxExcludedPilots'
+    | 'orcaTaxPaidPilots'
     | 'priceRegionId'
     | 'status'
     | 'notes'
@@ -355,6 +358,14 @@ export function FleetView({
   const { session } = detail;
   const isFrozen = session.status === 'archived';
   const orcaExcludedSet = new Set(session.orcaTaxExcludedPilots ?? []);
+  const orcaPaidSet = new Set(session.orcaTaxPaidPilots ?? []);
+  const activeComputed = exportComputed ?? computed;
+  const orcaTaxablePilots = activeComputed.pilots.filter((p) => p.orcaTaxEnabled && p.orcaTaxAmount > 0);
+  const orcaPaidPilotsCount = orcaTaxablePilots.filter((p) => orcaPaidSet.has(p.characterName)).length;
+  const orcaPaidIskTotal = orcaTaxablePilots.reduce(
+    (sum, p) => (orcaPaidSet.has(p.characterName) ? sum + p.orcaTaxAmount : sum),
+    0,
+  );
   const formattedOrcaRate = Number.isInteger(effectiveOrcaTaxRate)
     ? String(effectiveOrcaTaxRate)
     : effectiveOrcaTaxRate.toLocaleString('de-DE', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -374,6 +385,13 @@ export function FleetView({
     if (next.has(characterName)) next.delete(characterName);
     else next.add(characterName);
     onUpdateSession(session.id, { orcaTaxExcludedPilots: Array.from(next) });
+  };
+
+  const togglePilotOrcaTaxPaid = (characterName: string) => {
+    const next = new Set(session.orcaTaxPaidPilots ?? []);
+    if (next.has(characterName)) next.delete(characterName);
+    else next.add(characterName);
+    onUpdateSession(session.id, { orcaTaxPaidPilots: Array.from(next) });
   };
 
   const handleExportCsv = () => {
@@ -875,15 +893,38 @@ export function FleetView({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-                      <span className="text-[#98a2b3]">Dein Orca-Boost-Anteil:</span>
-                      <span
-                        className={`font-semibold ${
-                          (exportComputed ?? computed).totalOrcaTax > 0 ? 'text-[#7dd3fc]' : 'text-[#667085]'
-                        }`}
-                      >
-                        +{formatIsk((exportComputed ?? computed).totalOrcaTax)}
-                      </span>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[#98a2b3]">Dein Orca-Boost-Anteil:</span>
+                        <span
+                          className={`font-semibold ${
+                            activeComputed.totalOrcaTax > 0 ? 'text-[#7dd3fc]' : 'text-[#667085]'
+                          }`}
+                        >
+                          +{formatIsk(activeComputed.totalOrcaTax)}
+                        </span>
+                      </div>
+                      {effectiveOrcaTaxRate > 0 && orcaTaxablePilots.length > 0 && (
+                        <div className="flex items-center gap-2 border-l border-white/[0.08] pl-3">
+                          <span className="text-[#98a2b3]">Bezahlt:</span>
+                          <span
+                            className={`font-semibold ${
+                              orcaPaidPilotsCount === orcaTaxablePilots.length
+                                ? 'text-[#86efac]'
+                                : orcaPaidPilotsCount > 0
+                                  ? 'text-[#7dd3fc]'
+                                  : 'text-[#667085]'
+                            }`}
+                          >
+                            {orcaPaidPilotsCount}/{orcaTaxablePilots.length}
+                          </span>
+                          {orcaPaidIskTotal > 0 && (
+                            <span className="text-[11px] text-[#86efac]/90">
+                              ({formatIsk(orcaPaidIskTotal)})
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -910,6 +951,7 @@ export function FleetView({
                 }
                 const pilotOrcaTaxOn = !orcaExcludedSet.has(pilot.characterName);
                 const showPilotOrcaInfo = pilotOrcaTaxOn && effectiveOrcaTaxRate > 0;
+                const isPilotOrcaPaid = orcaPaidSet.has(pilot.characterName);
                 const selectedPilotOrcaTax = showPilotOrcaInfo
                   ? selectedPilotGross * (effectiveOrcaTaxRate / 100)
                   : 0;
@@ -1002,10 +1044,36 @@ export function FleetView({
                           />
                         </label>
                       </div>
-                      <div className="font-mono text-[11px] tracking-[0.1em] text-[#98a2b3] uppercase tabular-nums whitespace-nowrap">
-                        {isPartialPilotSelected
-                          ? `${String(pilotSelectedCount).padStart(2, '0')} / ${String(pilot.items.length).padStart(2, '0')} Items`
-                          : `${String(pilot.items.length).padStart(2, '0')} Items`}
+                      <div className="flex items-center gap-2.5">
+                        {showPilotOrcaInfo && (
+                          <button
+                            type="button"
+                            onClick={() => togglePilotOrcaTaxPaid(pilot.characterName)}
+                            aria-pressed={isPilotOrcaPaid}
+                            title={
+                              isPilotOrcaPaid
+                                ? `${pilot.characterName} als noch nicht bezahlt markieren`
+                                : `Orca-Tax von ${pilot.characterName} als bezahlt markieren`
+                            }
+                            className={`flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-[0.06em] uppercase transition-all whitespace-nowrap ${
+                              isPilotOrcaPaid
+                                ? 'border-[#4ade80]/45 bg-[#065f46]/80 text-[#dcfce7] shadow-[0_0_10px_-3px_rgba(74,222,128,0.45)] hover:border-[#4ade80]/70 hover:bg-[#047857]'
+                                : 'border-white/[0.12] bg-[#0e1116] text-[#98a2b3] hover:border-[#38bdf8]/50 hover:text-[#dbeafe]'
+                            }`}
+                          >
+                            {isPilotOrcaPaid ? (
+                              <Check className="h-2.5 w-2.5 text-[#86efac]" />
+                            ) : (
+                              <Clock className="h-2.5 w-2.5 text-[#7dd3fc]" />
+                            )}
+                            <span>{isPilotOrcaPaid ? 'Tax bezahlt' : 'Tax offen'}</span>
+                          </button>
+                        )}
+                        <div className="font-mono text-[11px] tracking-[0.1em] text-[#98a2b3] uppercase tabular-nums whitespace-nowrap">
+                          {isPartialPilotSelected
+                            ? `${String(pilotSelectedCount).padStart(2, '0')} / ${String(pilot.items.length).padStart(2, '0')} Items`
+                            : `${String(pilot.items.length).padStart(2, '0')} Items`}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1098,7 +1166,16 @@ export function FleetView({
                           <span>{formatIsk(selectedPilotGross)}</span>
                         </div>
                         <div className="flex items-center justify-between gap-3 font-mono text-[11px] text-[#7dd3fc] tabular-nums">
-                          <span>Orca-Tax (−{formattedOrcaRate} %)</span>
+                          <span className="flex items-center gap-1.5">
+                            <span>Orca-Tax (−{formattedOrcaRate} %)</span>
+                            <span
+                              className={`text-[10px] font-semibold uppercase tracking-[0.06em] ${
+                                isPilotOrcaPaid ? 'text-[#86efac]' : 'text-[#98a2b3]'
+                              }`}
+                            >
+                              · {isPilotOrcaPaid ? 'Bezahlt' : 'Offen'}
+                            </span>
+                          </span>
                           <span>−{formatIsk(selectedPilotOrcaTax)}</span>
                         </div>
                       </>
@@ -1191,12 +1268,21 @@ export function FleetView({
                     </div>
                     <div className="flex items-center justify-between text-xs text-[#bae6fd]">
                       <span className="font-mono uppercase tracking-[0.1em]">
-                        Orca-Tax Boost-Anteil ({formattedOrcaRate} % ·{' '}
-                        {(exportComputed ?? computed).pilots.filter((p) => p.orcaTaxEnabled && p.orcaTaxAmount > 0).length}/
-                        {(exportComputed ?? computed).pilots.length} Piloten)
+                        Orca-Tax Boost-Anteil ({formattedOrcaRate} % · {orcaTaxablePilots.length}/
+                        {activeComputed.pilots.length} Piloten ·{' '}
+                        <span
+                          className={
+                            orcaPaidPilotsCount === orcaTaxablePilots.length && orcaTaxablePilots.length > 0
+                              ? 'text-[#86efac]'
+                              : 'text-[#7dd3fc]'
+                          }
+                        >
+                          Bezahlt: {orcaPaidPilotsCount}/{orcaTaxablePilots.length}
+                        </span>
+                        )
                       </span>
                       <span className="font-mono font-semibold tabular-nums text-[#7dd3fc]">
-                        +{formatIsk((exportComputed ?? computed).totalOrcaTax)}
+                        +{formatIsk(activeComputed.totalOrcaTax)}
                       </span>
                     </div>
                   </>

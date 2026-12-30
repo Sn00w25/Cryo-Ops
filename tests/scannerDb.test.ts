@@ -277,6 +277,7 @@ describe('SQLite market & 3-in-1 scanner queries (isolated DB)', () => {
     const sess = dbMod.createSession({ name: 'Orca Ops Test', priceRegionId: 10000002 });
     assert.equal(sess.orcaTaxRate, 10);
     assert.deepEqual(sess.orcaTaxExcludedPilots, []);
+    assert.deepEqual(sess.orcaTaxPaidPilots, []);
     assert.equal(sess.hasFrozenPrices, false);
 
     dbMod.insertLootEntries(sess.id, 'test.txt', '/tmp/test.txt', [
@@ -290,13 +291,15 @@ describe('SQLite market & 3-in-1 scanner queries (isolated DB)', () => {
       },
     ]);
 
-    // Update Orca tax rate (values > 10 are clamped to 10% max) & excluded pilot
+    // Update Orca tax rate (values > 10 are clamped to 10% max), excluded pilot & paid pilot
     const clampedPatch = dbMod.updateSession(sess.id, {
       orcaTaxRate: 15,
       orcaTaxExcludedPilots: ['Booster Alt'],
+      orcaTaxPaidPilots: ['Miner One'],
     });
     assert.equal(clampedPatch?.orcaTaxRate, 10);
     assert.deepEqual(clampedPatch?.orcaTaxExcludedPilots, ['Booster Alt']);
+    assert.deepEqual(clampedPatch?.orcaTaxPaidPilots, ['Miner One']);
 
     const patched = dbMod.updateSession(sess.id, { orcaTaxRate: 7.5 });
     assert.equal(patched?.orcaTaxRate, 7.5);
@@ -305,6 +308,12 @@ describe('SQLite market & 3-in-1 scanner queries (isolated DB)', () => {
     const archived = dbMod.updateSession(sess.id, { status: 'archived' });
     assert.equal(archived?.status, 'archived');
     assert.equal(archived?.hasFrozenPrices, true);
+
+    // Paid status can still be toggled even while session is archived
+    const archivedPaidUpdate = dbMod.updateSession(sess.id, {
+      orcaTaxPaidPilots: ['Miner One', 'Miner Two'],
+    });
+    assert.deepEqual(archivedPaidUpdate?.orcaTaxPaidPilots, ['Miner One', 'Miner Two']);
 
     // Market price changes to 999 ISK
     dbMod.saveOrderSnapshot(10000002, 34, t2, [

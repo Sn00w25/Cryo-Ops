@@ -148,6 +148,7 @@ export function getDb(): DatabaseSync {
       payout_rate REAL NOT NULL DEFAULT 90,
       orca_tax_rate REAL NOT NULL DEFAULT 10,
       orca_tax_excluded_pilots TEXT NOT NULL DEFAULT '[]',
+      orca_tax_paid_pilots TEXT NOT NULL DEFAULT '[]',
       price_region_id INTEGER NOT NULL DEFAULT 10000002,
       status TEXT NOT NULL DEFAULT 'active',
       notes TEXT NOT NULL DEFAULT '',
@@ -322,6 +323,7 @@ export function getDb(): DatabaseSync {
     `ALTER TABLE fleet_sessions ADD COLUMN frozen_compressed_prices TEXT;`,
     `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_rate REAL NOT NULL DEFAULT 10;`,
     `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_excluded_pilots TEXT NOT NULL DEFAULT '[]';`,
+    `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_paid_pilots TEXT NOT NULL DEFAULT '[]';`,
   ]) {
     try {
       db.exec(sql);
@@ -671,7 +673,7 @@ export function listSessions(): FleetSession[] {
     .prepare(`
       SELECT
         s.id, s.name, s.created_at, s.started_at, s.payout_rate,
-        s.orca_tax_rate, s.orca_tax_excluded_pilots,
+        s.orca_tax_rate, s.orca_tax_excluded_pilots, s.orca_tax_paid_pilots,
         s.price_region_id, s.status, s.frozen_at,
         CASE WHEN s.frozen_prices IS NOT NULL THEN 1 ELSE 0 END AS has_frozen_prices,
         s.notes, s.compressed_items, s.auto_compress,
@@ -701,6 +703,13 @@ export function listSessions(): FleetSession[] {
     } catch {
       orcaTaxExcludedPilots = [];
     }
+    let orcaTaxPaidPilots: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.orca_tax_paid_pilots ?? '[]'));
+      if (Array.isArray(parsed)) orcaTaxPaidPilots = parsed.map(String);
+    } catch {
+      orcaTaxPaidPilots = [];
+    }
     const rawOrcaRate = Number(r.orca_tax_rate ?? 10);
     return {
       id: String(r.id),
@@ -710,6 +719,7 @@ export function listSessions(): FleetSession[] {
       payoutRate: Number(r.payout_rate),
       orcaTaxRate: Number.isFinite(rawOrcaRate) ? Math.max(0, Math.min(10, rawOrcaRate)) : 10,
       orcaTaxExcludedPilots,
+      orcaTaxPaidPilots,
       priceRegionId: Number(r.price_region_id),
       status: r.status === 'archived' ? 'archived' : 'active',
       frozenAt: r.frozen_at ? String(r.frozen_at) : null,
@@ -826,8 +836,8 @@ export function createSession(input: {
   }
 
   db.prepare(`
-    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, orca_tax_rate, orca_tax_excluded_pilots, price_region_id, status, notes, compressed_items, auto_compress, frozen_at, frozen_prices, frozen_compressed_prices)
-    VALUES (?, ?, ?, ?, ?, ?, '[]', ?, 'active', ?, '[]', 0, NULL, NULL, NULL)
+    INSERT INTO fleet_sessions (id, name, created_at, started_at, payout_rate, orca_tax_rate, orca_tax_excluded_pilots, orca_tax_paid_pilots, price_region_id, status, notes, compressed_items, auto_compress, frozen_at, frozen_prices, frozen_compressed_prices)
+    VALUES (?, ?, ?, ?, ?, ?, '[]', '[]', ?, 'active', ?, '[]', 0, NULL, NULL, NULL)
   `).run(id, input.name.trim(), now, now, payoutRate, orcaTaxRate, priceRegionId, notes);
 
   updateSettings({ activeSessionId: id });
@@ -839,6 +849,7 @@ export function createSession(input: {
     payoutRate,
     orcaTaxRate,
     orcaTaxExcludedPilots: [],
+    orcaTaxPaidPilots: [],
     priceRegionId,
     status: 'active',
     frozenAt: null,
@@ -861,6 +872,7 @@ export function updateSession(
       | 'payoutRate'
       | 'orcaTaxRate'
       | 'orcaTaxExcludedPilots'
+      | 'orcaTaxPaidPilots'
       | 'priceRegionId'
       | 'status'
       | 'notes'
@@ -906,6 +918,13 @@ export function updateSession(
     );
     fields.push('orca_tax_excluded_pilots = ?');
     values.push(JSON.stringify(cleanPilots));
+  }
+  if (Array.isArray(patch.orcaTaxPaidPilots)) {
+    const cleanPaidPilots = Array.from(
+      new Set(patch.orcaTaxPaidPilots.map((p) => String(p).trim()).filter(Boolean)),
+    );
+    fields.push('orca_tax_paid_pilots = ?');
+    values.push(JSON.stringify(cleanPaidPilots));
   }
   if (patch.priceRegionId !== undefined && nextStatus !== 'archived') {
     fields.push('price_region_id = ?');

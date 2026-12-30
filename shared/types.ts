@@ -49,6 +49,7 @@ export interface FleetSession {
   payoutRate: number;
   orcaTaxRate: number;
   orcaTaxExcludedPilots: string[];
+  orcaTaxPaidPilots: string[];
   priceRegionId: number;
   status: 'active' | 'archived';
   frozenAt: string | null;

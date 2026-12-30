@@ -398,6 +398,16 @@ async function startServer(): Promise<void> {
         .map((p) => String(p).trim())
         .filter((p) => p.length > 0 && p.length <= 160);
     }
+    if (body.orcaTaxPaidPilots !== undefined) {
+      if (!Array.isArray(body.orcaTaxPaidPilots)) {
+        res.status(400).json({ error: 'Ungültige Pilotenliste für bezahlte Orca-Tax.' });
+        return;
+      }
+      sanitized.orcaTaxPaidPilots = body.orcaTaxPaidPilots
+        .slice(0, 500)
+        .map((p) => String(p).trim())
+        .filter((p) => p.length > 0 && p.length <= 160);
+    }
     if (body.useLivePrices !== undefined) {
       sanitized.useLivePrices = body.useLivePrices === true;
     }
