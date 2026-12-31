@@ -7,6 +7,7 @@ import type { ExcludeFlags } from '../shared/types.ts';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cryo-ops-db-test-'));
 process.env.CRYO_OPS_HOME = tmpHome;
+process.env.CRYO_OPS_SKIP_SDE_SEED = '1';
 
 // Dynamically import after setting CRYO_OPS_HOME so SQLite runs inside an isolated temp directory
 const dbMod = await import('../server/db.ts');
@@ -345,5 +346,41 @@ describe('SQLite market & 3-in-1 scanner queries (isolated DB)', () => {
     const detailAfterRefresh = dbMod.getSessionDetail(sess.id);
     assert.equal(detailAfterRefresh?.session.hasFrozenPrices, false);
     assert.equal(detailAfterRefresh?.prices['Tritanium']?.unitPrice, 999);
+  });
+
+  it('seeds full CCP SDE marketplace structure (groups, items, regions, solar systems, NPC stations) idempotently', () => {
+    const first = dbMod.seedMarketCatalogFromSde();
+    assert.equal(first.seeded, true);
+    assert.ok((first.buildNumber ?? 0) > 0);
+    assert.ok(first.groups > 2000, `Expected >2000 market groups, got ${first.groups}`);
+    assert.ok(first.types > 15000, `Expected >15000 market items, got ${first.types}`);
+    assert.ok(first.systems > 8000, `Expected >8000 solar systems, got ${first.systems}`);
+    assert.ok(first.stations > 5000, `Expected >5000 NPC stations, got ${first.stations}`);
+
+    // Verify real SDE items, volumes, NPC station names, and hub metadata are intact
+    const tritanium = dbMod.searchMarketItems({
+      query: 'Tritanium',
+      regionId: 10000002,
+      excludeFlags: NO_EXCLUDE,
+      limit: 10,
+    });
+    assert.ok(tritanium.some((it) => it.typeId === 34 && it.name === 'Tritanium'));
+
+    const rifter = dbMod.getMarketItemById(587, 10000002, NO_EXCLUDE);
+    assert.equal(rifter?.name, 'Rifter');
+    assert.equal(rifter?.packagedVolume, 2500);
+    assert.ok((rifter?.volume ?? 0) > 20000);
+
+    const stations = dbMod.getCachedStationNames([60003760]);
+    assert.equal(stations.get(60003760), 'Jita IV - Moon 4 - Caldari Navy Assembly Plant');
+
+    const jitaRegion = dbMod.getRegions().find((r) => r.regionId === 10000002);
+    assert.equal(jitaRegion?.hubName, 'Jita');
+    assert.equal(jitaRegion?.isHub, true);
+
+    // Second call skips seeding because the current SDE build is already present
+    const second = dbMod.seedMarketCatalogFromSde();
+    assert.equal(second.seeded, false);
+    assert.equal(second.buildNumber, first.buildNumber);
   });
 });

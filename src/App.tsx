@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BarChart3, Radar } from 'lucide-react';
 import type {
   AppSettings,
@@ -15,13 +15,23 @@ import type {
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopNav, type ActiveTab } from './components/TopNav.tsx';
 import { FleetView, type FleetSessionPatch } from './components/FleetView.tsx';
-import { MarketView } from './components/MarketView.tsx';
-import { ScannerView } from './components/ScannerView.tsx';
-import { RefineryView } from './components/RefineryView.tsx';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
 import { CryoCheckbox } from './components/ModernControls.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
+
+const MarketView = lazy(() =>
+  import('./components/MarketView.tsx').then((m) => ({ default: m.MarketView })),
+);
+const ScannerView = lazy(() =>
+  import('./components/ScannerView.tsx').then((m) => ({ default: m.ScannerView })),
+);
+const RefineryView = lazy(() =>
+  import('./components/RefineryView.tsx').then((m) => ({ default: m.RefineryView })),
+);
+const IndustryView = lazy(() =>
+  import('./components/IndustryView.tsx').then((m) => ({ default: m.IndustryView })),
+);
 
 interface ToastItem {
   id: number;
@@ -485,6 +495,13 @@ export default function App() {
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <ErrorBoundary>
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center font-mono text-xs text-[#98a2b3]">
+                  Ansicht wird geladen…
+                </div>
+              }
+            >
             {activeTab === 'fleet' && (
               <FleetView
                 detail={sessionDetail}
@@ -590,6 +607,24 @@ export default function App() {
                 onNotify={notify}
               />
             )}
+            {activeTab === 'industry' && (
+              <IndustryView
+                regions={regions}
+                defaultRegionId={settings?.defaultRegionId ?? 10000002}
+                excludeFlags={
+                  settings?.excludeFlags ?? {
+                    nullsec: false,
+                    lowsec: false,
+                    highsec: false,
+                    npcStations: false,
+                    playerStations: false,
+                  }
+                }
+                syncStatus={syncStatus}
+                onNotify={notify}
+              />
+            )}
+            </Suspense>
           </ErrorBoundary>
         </main>
       </div>

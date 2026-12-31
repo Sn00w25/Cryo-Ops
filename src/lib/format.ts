@@ -31,13 +31,29 @@ export function formatIskCompactWithUnit(value: number | null | undefined): stri
   return `${nfInt.format(Math.round(value))} ISK`;
 }
 
-export function formatIskShort(value: number | null | undefined): string {
-  if (value == null || Number.isNaN(value)) return '—';
+export const formatIskShort = formatIskCompact;
+
+export function formatVolumeM3(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
-  if (abs >= 1_000_000_000) return `${nfDec2.format(value / 1_000_000_000)} B`;
-  if (abs >= 1_000_000) return `${nfDec2.format(value / 1_000_000)} M`;
-  if (abs >= 1_000) return `${nfDec2.format(value / 1_000)} K`;
-  return nfDec2.format(value);
+  if (abs >= 1000) return `${nfInt.format(Math.round(value))} m³`;
+  if (abs >= 10) return `${value.toLocaleString('de-DE', { maximumFractionDigits: 1 })} m³`;
+  if (abs >= 0.01) return `${nfDec2.format(value)} m³`;
+  if (abs === 0) return '0 m³';
+  return `${value.toLocaleString('de-DE', { maximumFractionDigits: 4 })} m³`;
+}
+
+export function formatDurationSeconds(totalSeconds: number | null | undefined): string {
+  if (totalSeconds == null || !Number.isFinite(totalSeconds) || totalSeconds < 0) return '—';
+  const sec = Math.round(totalSeconds);
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = sec % 60;
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  return `${secs}s`;
 }
 
 export function formatPct(value: number | null | undefined, signed = false): string {

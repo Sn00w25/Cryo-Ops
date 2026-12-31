@@ -63,13 +63,48 @@ describe('Refinery Ore Parser & Catalog', () => {
     assert.deepEqual(parsed.unrecognizedLines, ['Unbekanntes Modul 5']);
   });
 
-  it('toggles compressed <-> uncompressed ore variants cleanly', () => {
+  it('toggles compressed <-> uncompressed ore variants cleanly using SDE pairs', () => {
     const raw = findRefineryItemByName('Zeolites');
     assert.ok(raw !== null);
+    assert.equal(raw.typeId, 45490);
     const comp = toggleCompressedCatalogItem(raw);
     assert.equal(comp.name, 'Compressed Zeolites');
+    assert.equal(comp.typeId, 62463);
     assert.ok(Math.abs(comp.unitVolume - 0.1) < 1e-6);
     assert.equal(toggleCompressedCatalogItem(comp).name, 'Zeolites');
+  });
+
+  it('matches official CCP SDE yields for standard, Equinox, A0, and moon ores and resolves legacy names', () => {
+    const plagio = findRefineryItemByName('Plagioclase');
+    assert.deepEqual(plagio?.yieldsPerBatch, { Tritanium: 175, Mexallon: 70 });
+
+    const pyrox = findRefineryItemByName('Pyroxeres');
+    assert.deepEqual(pyrox?.yieldsPerBatch, { Pyerite: 90, Mexallon: 30 });
+
+    const kernite = findRefineryItemByName('Kernite');
+    assert.deepEqual(kernite?.yieldsPerBatch, { Mexallon: 60, Isogen: 120 });
+
+    const jaspet = findRefineryItemByName('Jaspet');
+    assert.deepEqual(jaspet?.yieldsPerBatch, { Mexallon: 150, Nocxium: 50 });
+
+    const omber = findRefineryItemByName('Omber');
+    assert.deepEqual(omber?.yieldsPerBatch, { Pyerite: 90, Isogen: 75 });
+
+    const mordunium = findRefineryItemByName('Mordunium');
+    assert.deepEqual(mordunium?.yieldsPerBatch, { Pyerite: 97 });
+
+    const kylixium = findRefineryItemByName('Kylixium');
+    assert.deepEqual(kylixium?.yieldsPerBatch, { Tritanium: 300, Pyerite: 200, Mexallon: 550 });
+
+    // Legacy pre-Grade names resolve to exact SDE entries
+    const legacyVeld = findRefineryItemByName('Compressed Concentrated Veldspar');
+    assert.equal(legacyVeld?.name, 'Compressed Veldspar II-Grade');
+    assert.equal(legacyVeld?.typeId, 62517);
+    assert.deepEqual(legacyVeld?.yieldsPerBatch, { Tritanium: 420 });
+
+    const legacyIce = findRefineryItemByName('Thick Blue Ice');
+    assert.equal(legacyIce?.name, 'Blue Ice IV-Grade');
+    assert.equal(legacyIce?.typeId, 17975);
   });
 });
 

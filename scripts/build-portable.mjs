@@ -56,6 +56,18 @@ fs.cpSync(distSrcDir, distOutDir, { recursive: true });
 fs.rmSync(path.join(distOutDir, 'src'), { recursive: true, force: true });
 fs.rmSync(path.join(distOutDir, 'assets', 'aistudio'), { recursive: true, force: true });
 
+// 4b. Copy all bundled EVE SDE seed files (marketplace, stargates, industry/PI) into portable app/data
+const sdeDataSrcDir = path.join(rootDir, 'server', 'data');
+if (fs.existsSync(sdeDataSrcDir)) {
+  const appDataDir = path.join(appOutDir, 'data');
+  fs.mkdirSync(appDataDir, { recursive: true });
+  for (const file of fs.readdirSync(sdeDataSrcDir)) {
+    if (file.endsWith('.json.gz')) {
+      fs.copyFileSync(path.join(sdeDataSrcDir, file), path.join(appDataDir, file));
+    }
+  }
+}
+
 // 5. Write version manifest inside app/
 const appManifest = {
   name: 'Cryo Ops',

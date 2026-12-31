@@ -995,7 +995,7 @@ export function RefineryView({
                       {manualCatalogOptions.map((it) => (
                         <option key={it.name} value={it.name}>
                           {it.name}
-                          {it.bonusPct > 0 ? ` (+${it.bonusPct}%)` : ''}
+                          {it.bonusPct > 0 ? ` (+${it.bonusPct}%)` : it.bonusPct < 0 ? ` (${it.bonusPct}%)` : ''}
                         </option>
                       ))}
                     </select>

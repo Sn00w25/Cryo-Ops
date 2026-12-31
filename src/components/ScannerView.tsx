@@ -35,6 +35,7 @@ import {
   formatNumber,
   formatPct,
   formatRatio,
+  formatVolumeM3,
   getEveSecColorClass,
   shortenStationName,
 } from '../lib/format.ts';
@@ -88,7 +89,7 @@ interface StoredScannerState {
   arbRouteFlag: RouteFlag;
   arbMinProfitM: string;
   arbMinMargin: string;
-  arbSort: 'profit' | 'margin' | 'jumps' | 'capital';
+  arbSort: 'profit' | 'margin' | 'jumps' | 'capital' | 'isk_m3';
 }
 
 function readStoredScannerState(defaultRegionId: number): StoredScannerState {
@@ -179,7 +180,11 @@ function readStoredScannerState(defaultRegionId: number): StoredScannerState {
       arbMinProfitM: typeof p.arbMinProfitM === 'string' ? p.arbMinProfitM : defaults.arbMinProfitM,
       arbMinMargin: typeof p.arbMinMargin === 'string' ? p.arbMinMargin : defaults.arbMinMargin,
       arbSort:
-        p.arbSort === 'profit' || p.arbSort === 'margin' || p.arbSort === 'jumps' || p.arbSort === 'capital'
+        p.arbSort === 'profit' ||
+        p.arbSort === 'margin' ||
+        p.arbSort === 'jumps' ||
+        p.arbSort === 'capital' ||
+        p.arbSort === 'isk_m3'
           ? p.arbSort
           : defaults.arbSort,
     };
@@ -345,7 +350,7 @@ export function ScannerView({
   const [arbRouteFlag, setArbRouteFlag] = useState<RouteFlag>(initialMask.arbRouteFlag);
   const [arbMinProfitM, setArbMinProfitM] = useState<string>(initialMask.arbMinProfitM);
   const [arbMinMargin, setArbMinMargin] = useState<string>(initialMask.arbMinMargin);
-  const [arbSort, setArbSort] = useState<'profit' | 'margin' | 'jumps' | 'capital'>(initialMask.arbSort);
+  const [arbSort, setArbSort] = useState<'profit' | 'margin' | 'jumps' | 'capital' | 'isk_m3'>(initialMask.arbSort);
   const [arbLoading, setArbLoading] = useState(false);
   const [arbResults, setArbResults] = useState<ArbitrageScanResult[]>([]);
   const [arbMeta, setArbMeta] = useState<{
@@ -770,6 +775,8 @@ export function ScannerView({
       arr.sort((a, b) => (a.jumps ?? 9999) - (b.jumps ?? 9999));
     } else if (arbSort === 'capital') {
       arr.sort((a, b) => a.totalCapital - b.totalCapital);
+    } else if (arbSort === 'isk_m3') {
+      arr.sort((a, b) => (b.iskPerM3 ?? -1) - (a.iskPerM3 ?? -1));
     } else {
       arr.sort((a, b) => b.totalNetProfit - a.totalNetProfit);
     }
@@ -1935,6 +1942,7 @@ export function ScannerView({
                   {(
                     [
                       ['profit', 'Netto-Gewinn'],
+                      ['isk_m3', 'ISK / m³'],
                       ['margin', 'Netto-Marge %'],
                       ['jumps', 'Wenigste Jumps'],
                       ['capital', 'Kapitalbedarf'],
@@ -2059,6 +2067,18 @@ export function ScannerView({
                             <div className="text-[#e2e8f0]">{formatNumber(row.tradableQty)} Stk</div>
                             <div className="text-[11px] text-[#667085]">
                               Kap: {formatIskCompact(row.totalCapital)}
+                              {row.totalVolumeM3 != null && (
+                                <span
+                                  className="ml-1.5 text-[#94a3b8]"
+                                  title={
+                                    row.unitVolumeM3 != null
+                                      ? `Verpacktes Volumen: ${formatVolumeM3(row.unitVolumeM3)} / Stk`
+                                      : undefined
+                                  }
+                                >
+                                  · {formatVolumeM3(row.totalVolumeM3)}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="px-3 py-2.5 text-right font-mono tabular-nums">
@@ -2074,6 +2094,12 @@ export function ScannerView({
                               +{formatIskCompact(row.totalNetProfit)} ISK
                             </div>
                             <div className="text-[10px] text-[#98a2b3]">
+                              {row.iskPerM3 != null && (
+                                <span className="font-semibold text-[#7dd3fc]">
+                                  {formatIskCompact(row.iskPerM3)} ISK/m³
+                                </span>
+                              )}
+                              {row.iskPerM3 != null && ' · '}
                               {row.dailyVolumeDest != null
                                 ? `Ziel Ø ${formatNumber(row.dailyVolumeDest)} Stk/T`
                                 : row.mode === 'instant'

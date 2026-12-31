@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AppSettings,
@@ -21,6 +22,7 @@ import {
   maxPositive,
   minPositive,
 } from '../shared/tradingMath.ts';
+import { resolveSdeDataFile } from './sdePaths.ts';
 
 export const ROOT_DIR = process.env.CRYO_OPS_HOME
   ? path.resolve(process.env.CRYO_OPS_HOME)
@@ -99,6 +101,9 @@ function openDatabaseWithRecovery(): DatabaseSync {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA synchronous = NORMAL;');
     db.exec('PRAGMA foreign_keys = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA temp_store = MEMORY;');
+    db.exec('PRAGMA cache_size = -16000;');
     db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').all();
     return db;
   };
@@ -206,6 +211,8 @@ export function getDb(): DatabaseSync {
       type_id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
       market_group_id INTEGER,
+      volume REAL NOT NULL DEFAULT 0,
+      packaged_volume REAL,
       updated_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_types_name ON item_types(name COLLATE NOCASE);
@@ -227,6 +234,7 @@ export function getDb(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS stations (
       location_id INTEGER PRIMARY KEY,
       name TEXT NOT NULL,
+      reprocessing_efficiency REAL NOT NULL DEFAULT 0.5,
       updated_at TEXT NOT NULL
     );
 
@@ -324,6 +332,9 @@ export function getDb(): DatabaseSync {
     `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_rate REAL NOT NULL DEFAULT 10;`,
     `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_excluded_pilots TEXT NOT NULL DEFAULT '[]';`,
     `ALTER TABLE fleet_sessions ADD COLUMN orca_tax_paid_pilots TEXT NOT NULL DEFAULT '[]';`,
+    `ALTER TABLE item_types ADD COLUMN volume REAL NOT NULL DEFAULT 0;`,
+    `ALTER TABLE item_types ADD COLUMN packaged_volume REAL;`,
+    `ALTER TABLE stations ADD COLUMN reprocessing_efficiency REAL NOT NULL DEFAULT 0.5;`,
   ]) {
     try {
       db.exec(sql);
@@ -357,34 +368,7 @@ export function getDb(): DatabaseSync {
     insertStation.run(locId, name, seedNow);
   }
 
-  const insertRoute = db.prepare(`
-    INSERT OR IGNORE INTO system_routes (origin_system_id, destination_system_id, route_flag, jumps, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-  `);
-  // [sysA, sysB, secureJumps, shortestJumps] — Jita 30000142, Perimeter 30000144, Amarr 30002187, Dodixie 30002659, Rens 30002510, Hek 30002053
-  const hubRoutes: Array<[number, number, number, number]> = [
-    [30000142, 30000144, 1, 1],
-    [30000142, 30002659, 15, 12],
-    [30000142, 30002510, 26, 13],
-    [30000142, 30002053, 21, 10],
-    [30000142, 30002187, 45, 11],
-    [30002187, 30002659, 35, 16],
-    [30002187, 30002510, 27, 13],
-    [30002187, 30002053, 31, 15],
-    [30002659, 30002510, 16, 12],
-    [30002659, 30002053, 12, 10],
-    [30002510, 30002053, 6, 6],
-    [30000144, 30002187, 46, 12],
-    [30000144, 30002659, 16, 13],
-    [30000144, 30002510, 27, 14],
-    [30000144, 30002053, 22, 11],
-  ];
-  for (const [a, b, sec, sho] of hubRoutes) {
-    insertRoute.run(a, b, 'secure', sec, seedNow);
-    insertRoute.run(b, a, 'secure', sec, seedNow);
-    insertRoute.run(a, b, 'shortest', sho, seedNow);
-    insertRoute.run(b, a, 'shortest', sho, seedNow);
-  }
+  // K-space jump routes are computed dynamically offline from CCP's SDE stargate graph (server/sdeRouting.ts).
 
   // Ensure default settings exist
   const defaults: Omit<AppSettings, 'hasUpdateToken'> = {
@@ -402,11 +386,176 @@ export function getDb(): DatabaseSync {
   }
 
   dbInstance = db;
+  if (process.env.CRYO_OPS_SKIP_SDE_SEED !== '1') {
+    try {
+      seedMarketCatalogFromSde(db);
+    } catch (err) {
+      console.warn('[Cryo Ops] SDE Marketplace-Seed konnte nicht geladen werden:', err);
+    }
+  }
   seedInitialDemoSessionIfEmpty(db);
   return db;
 }
 
+interface MarketSdeSeedPayload {
+  buildNumber: number;
+  releaseDate: string;
+  groups: Array<[number, number | null, string, string, number]>;
+  types: Array<[number, string, number, number?, (number | null)?]>;
+  regions: Array<[number, string]>;
+  systems: Array<[number, number]>;
+  stations?: Array<[number, string, (number | null)?]>;
+}
+
+const MARKET_SDE_SCHEMA_REV = 'v3';
+
+export function seedMarketCatalogFromSde(
+  dbArg?: DatabaseSync,
+  force = false,
+): {
+  seeded: boolean;
+  buildNumber: number | null;
+  groups: number;
+  types: number;
+  regions: number;
+  systems: number;
+  stations: number;
+} {
+  const seedPath = resolveSdeDataFile('market-sde-seed.json.gz', ROOT_DIR);
+  if (!seedPath) {
+    return { seeded: false, buildNumber: null, groups: 0, types: 0, regions: 0, systems: 0, stations: 0 };
+  }
+
+  const db = dbArg ?? getDb();
+  const rawGz = fs.readFileSync(seedPath);
+  const payload = JSON.parse(zlib.gunzipSync(rawGz).toString('utf8')) as MarketSdeSeedPayload;
+  const stationList = Array.isArray(payload.stations) ? payload.stations : [];
+  const buildTag = `${payload.buildNumber ?? ''}:${MARKET_SDE_SCHEMA_REV}`;
+
+  if (!force && payload.buildNumber) {
+    const existingBuild = db
+      .prepare(`SELECT value FROM settings WHERE key = 'sde_market_build'`)
+      .get() as { value: string } | undefined;
+    if (existingBuild?.value === buildTag) {
+      const counts = db
+        .prepare(
+          `SELECT
+            (SELECT COUNT(*) FROM market_groups) AS mg,
+            (SELECT COUNT(*) FROM item_types) AS it,
+            (SELECT COUNT(*) FROM stations) AS st`,
+        )
+        .get() as { mg: number; it: number; st: number };
+      if (
+        counts.mg >= payload.groups.length &&
+        counts.it >= payload.types.length &&
+        counts.st >= stationList.length
+      ) {
+        return {
+          seeded: false,
+          buildNumber: payload.buildNumber,
+          groups: counts.mg,
+          types: counts.it,
+          regions: payload.regions.length,
+          systems: payload.systems.length,
+          stations: counts.st,
+        };
+      }
+    }
+  }
+
+  const now = payload.releaseDate || new Date().toISOString();
+  const upsertGroup = db.prepare(`
+    INSERT INTO market_groups (market_group_id, parent_group_id, name, description, has_types, loaded, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, ?)
+    ON CONFLICT(market_group_id) DO UPDATE SET
+      parent_group_id = excluded.parent_group_id,
+      name = excluded.name,
+      description = excluded.description,
+      has_types = excluded.has_types,
+      loaded = 1,
+      updated_at = excluded.updated_at
+  `);
+  const upsertType = db.prepare(`
+    INSERT INTO item_types (type_id, name, market_group_id, volume, packaged_volume, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(type_id) DO UPDATE SET
+      name = excluded.name,
+      market_group_id = excluded.market_group_id,
+      volume = excluded.volume,
+      packaged_volume = excluded.packaged_volume,
+      updated_at = excluded.updated_at
+  `);
+  const upsertSystem = db.prepare(`
+    INSERT INTO solar_systems (system_id, security_status, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(system_id) DO UPDATE SET
+      security_status = excluded.security_status,
+      updated_at = excluded.updated_at
+  `);
+  const upsertStation = db.prepare(`
+    INSERT INTO stations (location_id, name, reprocessing_efficiency, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(location_id) DO UPDATE SET
+      name = excluded.name,
+      reprocessing_efficiency = excluded.reprocessing_efficiency,
+      updated_at = excluded.updated_at
+  `);
+  const insertRegion = db.prepare(`
+    INSERT OR IGNORE INTO regions (region_id, name, hub_name, is_hub)
+    VALUES (?, ?, NULL, 0)
+  `);
+  const upsertSetting = db.prepare(`
+    INSERT INTO settings (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `);
+
+  db.exec('BEGIN');
+  try {
+    for (const [id, parentId, name, desc, hasTypes] of payload.groups) {
+      upsertGroup.run(id, parentId, name, desc, hasTypes, now);
+    }
+    for (const row of payload.types) {
+      const [typeId, name, marketGroupId, vol = 0, pkgVol = null] = row;
+      upsertType.run(typeId, name, marketGroupId, Number(vol) || 0, pkgVol != null ? Number(pkgVol) : null, now);
+    }
+    for (const [systemId, sec] of payload.systems) {
+      upsertSystem.run(systemId, sec, now);
+    }
+    for (const [stationId, stationName, repro = 0.5] of stationList) {
+      upsertStation.run(stationId, stationName, Number(repro) || 0.5, now);
+    }
+    for (const [regionId, name] of payload.regions) {
+      insertRegion.run(regionId, name);
+    }
+    // Clear stale route cache rows on SDE build upgrade so fresh SDE stargate routing takes precedence
+    db.prepare(`DELETE FROM system_routes`).run();
+    if (payload.buildNumber) {
+      upsertSetting.run('sde_market_build', buildTag);
+    }
+    if (payload.releaseDate) {
+      upsertSetting.run('sde_market_release_date', payload.releaseDate);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  marketGroupChildrenCache = null;
+
+  return {
+    seeded: true,
+    buildNumber: payload.buildNumber,
+    groups: payload.groups.length,
+    types: payload.types.length,
+    regions: payload.regions.length,
+    systems: payload.systems.length,
+    stations: stationList.length,
+  };
+}
+
 export function closeDb(): void {
+  marketGroupChildrenCache = null;
   if (!dbInstance) return;
   try {
     dbInstance.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -747,7 +896,7 @@ function resolveSessionPricesLive(
     .prepare(`
       SELECT e.item_name, COALESCE(e.type_id, t.type_id) AS type_id
       FROM loot_entries e
-      LEFT JOIN item_types t ON LOWER(t.name) = LOWER(e.item_name)
+      LEFT JOIN item_types t ON t.name COLLATE NOCASE = e.item_name
       WHERE e.session_id = ?
     `)
     .all(sessionId) as Array<{ item_name: string; type_id: number | null }>;
@@ -1028,7 +1177,7 @@ export function getSessionDetail(id: string, excludeFlags?: ExcludeFlags): {
         e.item_group, e.quantity, e.source_file
       FROM loot_entries e
       LEFT JOIN characters c ON LOWER(c.character_name) = LOWER(e.character_name)
-      LEFT JOIN item_types t ON LOWER(t.name) = LOWER(e.item_name)
+      LEFT JOIN item_types t ON t.name COLLATE NOCASE = e.item_name
       WHERE e.session_id = ?
       ORDER BY e.timestamp DESC, e.character_name ASC
     `)
@@ -1319,10 +1468,34 @@ export function upsertMarketGroups(
       );
     }
     db.exec('COMMIT');
+    marketGroupChildrenCache = null;
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
+}
+
+let marketGroupChildrenCache: Map<number, number[]> | null = null;
+
+function getMarketGroupChildrenMap(): Map<number, number[]> {
+  if (marketGroupChildrenCache) return marketGroupChildrenCache;
+  const db = getDb();
+  const rows = db
+    .prepare(`SELECT market_group_id, parent_group_id FROM market_groups`)
+    .all() as Array<{ market_group_id: number; parent_group_id: number | null }>;
+  const map = new Map<number, number[]>();
+  for (const g of rows) {
+    if (g.parent_group_id != null) {
+      let list = map.get(g.parent_group_id);
+      if (!list) {
+        list = [];
+        map.set(g.parent_group_id, list);
+      }
+      list.push(g.market_group_id);
+    }
+  }
+  marketGroupChildrenCache = map;
+  return map;
 }
 
 export function listMarketGroups(): MarketGroup[] {
@@ -1331,9 +1504,21 @@ export function listMarketGroups(): MarketGroup[] {
     .prepare(`
       SELECT
         g.market_group_id, g.parent_group_id, g.name, g.description, g.has_types, g.loaded,
-        (SELECT COUNT(*) FROM market_groups c WHERE c.parent_group_id = g.market_group_id) AS child_count,
-        (SELECT COUNT(*) FROM item_types t WHERE t.market_group_id = g.market_group_id) AS type_count
+        COALESCE(cc.child_count, 0) AS child_count,
+        COALESCE(tc.type_count, 0) AS type_count
       FROM market_groups g
+      LEFT JOIN (
+        SELECT parent_group_id, COUNT(*) AS child_count
+        FROM market_groups
+        WHERE parent_group_id IS NOT NULL
+        GROUP BY parent_group_id
+      ) cc ON cc.parent_group_id = g.market_group_id
+      LEFT JOIN (
+        SELECT market_group_id, COUNT(*) AS type_count
+        FROM item_types
+        WHERE market_group_id IS NOT NULL
+        GROUP BY market_group_id
+      ) tc ON tc.market_group_id = g.market_group_id
       ORDER BY g.name ASC
     `)
     .all() as Array<Record<string, unknown>>;
@@ -1351,19 +1536,7 @@ export function listMarketGroups(): MarketGroup[] {
 }
 
 export function getDescendantGroupIds(rootGroupId: number): number[] {
-  const db = getDb();
-  const rows = db
-    .prepare(`SELECT market_group_id, parent_group_id FROM market_groups`)
-    .all() as Array<{ market_group_id: number; parent_group_id: number | null }>;
-
-  const childrenMap = new Map<number, number[]>();
-  for (const g of rows) {
-    if (g.parent_group_id != null) {
-      const list = childrenMap.get(g.parent_group_id) ?? [];
-      list.push(g.market_group_id);
-      childrenMap.set(g.parent_group_id, list);
-    }
-  }
+  const childrenMap = getMarketGroupChildrenMap();
   const result: number[] = [];
   const queue = [rootGroupId];
   const seen = new Set<number>();
@@ -1389,6 +1562,8 @@ function enrichMarketItemsBatch(
     name: string;
     market_group_id: number | null;
     group_name: string | null;
+    volume?: number | null;
+    packaged_volume?: number | null;
   }>,
   regionId: number,
   excludeFlags: ExcludeFlags,
@@ -1544,6 +1719,9 @@ function enrichMarketItemsBatch(
       name: r.name,
       marketGroupId: r.market_group_id,
       groupName: r.group_name ?? undefined,
+      volume: r.volume != null && Number(r.volume) > 0 ? Number(r.volume) : null,
+      packagedVolume:
+        r.packaged_volume != null && Number(r.packaged_volume) > 0 ? Number(r.packaged_volume) : null,
       latestAvg: hist[0]?.average ?? null,
       avg5d: avgOf(hist.slice(0, 5)),
       avg15d: avgOf(hist.slice(0, 15)),
@@ -1596,7 +1774,7 @@ export function searchMarketItems(params: {
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   const rows = db
     .prepare(`
-      SELECT t.type_id, t.name, t.market_group_id, g.name AS group_name
+      SELECT t.type_id, t.name, t.market_group_id, t.volume, t.packaged_volume, g.name AS group_name
       FROM item_types t
       LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
       ${whereSql}
@@ -1607,6 +1785,8 @@ export function searchMarketItems(params: {
     type_id: number;
     name: string;
     market_group_id: number | null;
+    volume: number | null;
+    packaged_volume: number | null;
     group_name: string | null;
   }>;
 
@@ -1626,13 +1806,20 @@ export function getMarketItemById(
   const db = getDb();
   const row = db
     .prepare(`
-      SELECT t.type_id, t.name, t.market_group_id, g.name AS group_name
+      SELECT t.type_id, t.name, t.market_group_id, t.volume, t.packaged_volume, g.name AS group_name
       FROM item_types t
       LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
       WHERE t.type_id = ?
     `)
     .get(typeId) as
-    | { type_id: number; name: string; market_group_id: number | null; group_name: string | null }
+    | {
+        type_id: number;
+        name: string;
+        market_group_id: number | null;
+        volume: number | null;
+        packaged_volume: number | null;
+        group_name: string | null;
+      }
     | undefined;
   if (!row) return null;
   return enrichMarketItemsBatch([row], regionId, excludeFlags)[0] ?? null;
@@ -1692,7 +1879,7 @@ export function getRefineryMarketPrices(params: {
       SELECT t.type_id, t.name, t.market_group_id, g.name AS group_name
       FROM item_types t
       LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
-      WHERE LOWER(t.name) IN (${placeholders})
+      WHERE t.name COLLATE NOCASE IN (${placeholders})
     `)
     .all(...lowerNames) as Array<{
     type_id: number;
@@ -1763,6 +1950,73 @@ export function getRefineryMarketPrices(params: {
     };
   }
   return result;
+}
+
+export function getMarketPricesByTypeIds(params: {
+  typeIds: number[];
+  regionId: number;
+  excludeFlags: ExcludeFlags;
+}): Map<number, MarketItem> {
+  const uniqueIds = Array.from(
+    new Set(params.typeIds.filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (uniqueIds.length === 0) return new Map();
+
+  const db = getDb();
+  const batchInput: Array<{
+    type_id: number;
+    name: string;
+    market_group_id: number | null;
+    group_name: string | null;
+    volume?: number | null;
+    packaged_volume?: number | null;
+  }> = [];
+
+  const found = new Set<number>();
+  const chunkSize = 400;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db
+      .prepare(`
+        SELECT t.type_id, t.name, t.market_group_id, g.name AS group_name, t.volume, t.packaged_volume
+        FROM item_types t
+        LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
+        WHERE t.type_id IN (${placeholders})
+      `)
+      .all(...chunk) as Array<{
+      type_id: number;
+      name: string;
+      market_group_id: number | null;
+      group_name: string | null;
+      volume: number | null;
+      packaged_volume: number | null;
+    }>;
+    for (const r of rows) {
+      found.add(r.type_id);
+      batchInput.push(r);
+    }
+  }
+
+  for (const tid of uniqueIds) {
+    if (!found.has(tid)) {
+      batchInput.push({
+        type_id: tid,
+        name: `Type #${tid}`,
+        market_group_id: null,
+        group_name: null,
+        volume: null,
+        packaged_volume: null,
+      });
+    }
+  }
+
+  const enriched = enrichMarketItemsBatch(batchInput, params.regionId, params.excludeFlags);
+  const map = new Map<number, MarketItem>();
+  for (const item of enriched) {
+    map.set(item.typeId, item);
+  }
+  return map;
 }
 
 function getLiveDailyHistoryPoints(regionId: number, typeId: number): PriceHistoryPoint[] {

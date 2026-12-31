@@ -26,6 +26,7 @@ import {
   getDescendantGroupIds,
   getRegions,
 } from './db.ts';
+import { computeOfflineRouteJumps } from './sdeRouting.ts';
 
 type RawRegionOrderRow = {
   region_id: number;
@@ -168,7 +169,8 @@ export function getCachedRouteJumps(
       `SELECT jumps FROM system_routes WHERE origin_system_id = ? AND destination_system_id = ? AND route_flag = ?`,
     )
     .get(originSystemId, destSystemId, flag) as { jumps: number } | undefined;
-  return row ? Number(row.jumps) : null;
+  if (row) return Number(row.jumps);
+  return computeOfflineRouteJumps(originSystemId, destSystemId, flag);
 }
 
 export function getCachedRouteJumpsMap(
@@ -191,6 +193,11 @@ export function getCachedRouteJumpsMap(
     const row = stmt.get(p.origin, p.dest, flag) as { jumps: number } | undefined;
     if (row) {
       result.set(key, Number(row.jumps));
+      continue;
+    }
+    const offline = computeOfflineRouteJumps(p.origin, p.dest, flag);
+    if (offline != null) {
+      result.set(key, offline);
     }
   }
   return result;
@@ -363,8 +370,10 @@ function getGroupTypeIdSet(groupId: number | null | undefined): Set<number> | nu
   return new Set(rows.map((r) => r.type_id));
 }
 
-function getItemMetaMap(typeIds: number[]): Map<number, { name: string; groupName?: string }> {
-  const map = new Map<number, { name: string; groupName?: string }>();
+function getItemMetaMap(
+  typeIds: number[],
+): Map<number, { name: string; groupName?: string; unitVolumeM3: number | null }> {
+  const map = new Map<number, { name: string; groupName?: string; unitVolumeM3: number | null }>();
   const unique = Array.from(new Set(typeIds));
   if (unique.length === 0) return map;
   const db = getDb();
@@ -372,14 +381,26 @@ function getItemMetaMap(typeIds: number[]): Map<number, { name: string; groupNam
     const chunk = unique.slice(i, i + 400);
     const rows = db
       .prepare(`
-        SELECT t.type_id, t.name, g.name AS group_name
+        SELECT t.type_id, t.name, t.volume, t.packaged_volume, g.name AS group_name
         FROM item_types t
         LEFT JOIN market_groups g ON g.market_group_id = t.market_group_id
         WHERE t.type_id IN (${chunk.map(() => '?').join(',')})
       `)
-      .all(...chunk) as Array<{ type_id: number; name: string; group_name: string | null }>;
+      .all(...chunk) as Array<{
+      type_id: number;
+      name: string;
+      volume: number | null;
+      packaged_volume: number | null;
+      group_name: string | null;
+    }>;
     for (const r of rows) {
-      map.set(r.type_id, { name: r.name, groupName: r.group_name ?? undefined });
+      const pkg = r.packaged_volume != null && Number(r.packaged_volume) > 0 ? Number(r.packaged_volume) : null;
+      const vol = r.volume != null && Number(r.volume) > 0 ? Number(r.volume) : null;
+      map.set(r.type_id, {
+        name: r.name,
+        groupName: r.group_name ?? undefined,
+        unitVolumeM3: pkg ?? vol,
+      });
     }
   }
   return map;
@@ -1089,12 +1110,18 @@ export function runArbitrageScanQuery(params: {
         : `Station #${c.dest.locationId}`);
 
     const destDaily = destHistCache.get(c.dest.regionId)?.get(c.typeId)?.dailyVolume ?? null;
+    const meta = itemMeta.get(c.typeId);
+    const unitVolumeM3 = meta?.unitVolumeM3 ?? null;
+    const totalVolumeM3 =
+      unitVolumeM3 != null && unitVolumeM3 > 0 ? unitVolumeM3 * c.tradableQty : null;
+    const iskPerM3 =
+      totalVolumeM3 != null && totalVolumeM3 > 0 ? c.totalNetProfit / totalVolumeM3 : null;
 
     return {
       id: `${c.typeId}:${c.origin.regionId}:${c.origin.locationId}->${c.dest.regionId}:${c.dest.locationId}`,
       typeId: c.typeId,
-      itemName: itemMeta.get(c.typeId)?.name ?? `Type #${c.typeId}`,
-      groupName: itemMeta.get(c.typeId)?.groupName,
+      itemName: meta?.name ?? `Type #${c.typeId}`,
+      groupName: meta?.groupName,
       mode: params.mode,
       buyRegionId: c.origin.regionId,
       buyRegionName: regionMap.get(c.origin.regionId) ?? `Region #${c.origin.regionId}`,
@@ -1122,6 +1149,9 @@ export function runArbitrageScanQuery(params: {
       routeFlag: params.routeFlag,
       sameRegion: c.origin.regionId === c.dest.regionId,
       dailyVolumeDest: destDaily,
+      unitVolumeM3,
+      totalVolumeM3,
+      iskPerM3,
     };
   });
 

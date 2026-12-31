@@ -150,6 +150,8 @@ export interface MarketItem {
   name: string;
   marketGroupId: number | null;
   groupName?: string;
+  volume?: number | null;
+  packagedVolume?: number | null;
   latestAvg?: number | null;
   avg5d?: number | null;
   avg15d?: number | null;
@@ -413,6 +415,104 @@ export interface ArbitrageScanResult {
   routeFlag: RouteFlag;
   sameRegion: boolean;
   dailyVolumeDest: number | null;
+  unitVolumeM3?: number | null;
+  totalVolumeM3?: number | null;
+  iskPerM3?: number | null;
+}
+
+export type IndustryActivity = 'manufacturing' | 'reaction';
+
+export interface IndustryBlueprintSummary {
+  blueprintTypeId: number;
+  blueprintName: string;
+  activity: IndustryActivity;
+  productTypeId: number;
+  productName: string;
+  productQty: number;
+  baseTimeSec: number;
+  groupName: string;
+  materialCount: number;
+}
+
+export interface IndustryMaterialLine {
+  typeId: number;
+  name: string;
+  baseQtyPerRun: number;
+  adjustedQty: number;
+  unitVolumeM3: number;
+  totalVolumeM3: number;
+  unitPrice: number | null;
+  totalCost: number | null;
+  buyMax: number | null;
+  sellMin: number | null;
+  avg30d: number | null;
+}
+
+export interface IndustryBlueprintEvaluation {
+  blueprint: IndustryBlueprintSummary;
+  runs: number;
+  meLevel: number;
+  teLevel: number;
+  facilityMaterialBonusPct: number;
+  facilityTimeBonusPct: number;
+  systemCostIndexPct: number;
+  facilityTaxPct: number;
+  salesTaxPct: number;
+  totalOutputQty: number;
+  totalTimeSec: number;
+  productUnitVolumeM3: number;
+  productTotalVolumeM3: number;
+  productUnitPrice: number | null;
+  productBuyMax: number | null;
+  productSellMin: number | null;
+  productAvg30d: number | null;
+  grossRevenue: number | null;
+  salesTaxCost: number;
+  netRevenue: number | null;
+  totalMaterialCost: number | null;
+  jobInstallCost: number;
+  totalCost: number | null;
+  netProfit: number | null;
+  marginPct: number | null;
+  iskPerHour: number | null;
+  materials: IndustryMaterialLine[];
+  missingPriceTypeIds: number[];
+}
+
+export interface PiSchematicMaterialLine {
+  typeId: number;
+  name: string;
+  tier: number;
+  qtyPerCycle: number;
+  unitVolumeM3: number;
+  unitPrice: number | null;
+  cycleCost: number | null;
+  importTaxPerCycle: number;
+}
+
+export interface PiSchematicEvaluation {
+  schematicId: number;
+  name: string;
+  tier: number;
+  cycleTimeSec: number;
+  cyclesPerHour: number;
+  outputTypeId: number;
+  outputName: string;
+  outputQtyPerCycle: number;
+  outputUnitVolumeM3: number;
+  outputUnitPrice: number | null;
+  outputCycleRevenue: number | null;
+  exportTaxPerCycle: number;
+  importTaxPerCycle: number;
+  totalPocoTaxPerCycle: number;
+  inputCycleCost: number | null;
+  netProfitPerCycle: number | null;
+  netProfitPerHour: number | null;
+  marginPct: number | null;
+  inputVolumePerHour: number;
+  outputVolumePerHour: number;
+  inputs: PiSchematicMaterialLine[];
+  missingPriceTypeIds: number[];
 }
 
 export type ServerEvent =

@@ -34,6 +34,7 @@ import {
   upsertStationNames,
   upsertSystemSecurity,
 } from './db.ts';
+import { computeOfflineRouteJumps } from './sdeRouting.ts';
 
 const ESI_BASE = 'https://esi.evetech.net/latest';
 const USER_AGENT = 'EVE-Fleet-Loot-Dashboard/1.0 (local-desktop-tool)';
@@ -1627,6 +1628,7 @@ export async function resolveScannerArbitrageMetadata(params: {
     const key = p.origin < p.dest ? `${p.origin}:${p.dest}` : `${p.dest}:${p.origin}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    if (computeOfflineRouteJumps(p.origin, p.dest, params.routeFlag) !== null) continue;
     if (getCachedRouteJumps(p.origin, p.dest, params.routeFlag) !== null) continue;
     pendingPairs.push(p);
     if (pendingPairs.length >= maxAllowed) break;

@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js portable-build",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "sync:sde": "node scripts/sync-refinery-sde.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

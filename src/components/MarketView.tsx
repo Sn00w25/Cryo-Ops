@@ -53,6 +53,7 @@ import {
   formatIskShort,
   formatNumber,
   formatShortDate,
+  formatVolumeM3,
   getEveSecColorClass,
   shortenStationName,
 } from '../lib/format.ts';
@@ -1395,9 +1396,31 @@ export function MarketView({
                 <div className="font-mono text-[10px] tracking-[0.14em] text-[#667085] uppercase">
                   Preisentwicklung (Max. 500 Tage · Durchschnitt)
                 </div>
-                <h2 className="mt-0.5 text-lg font-bold text-[#f3f5f8]">
-                  {itemDetail ? itemDetail.item.name : 'Item aus der Tabelle wählen'}
-                </h2>
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                  <h2 className="text-lg font-bold text-[#f3f5f8]">
+                    {itemDetail ? itemDetail.item.name : 'Item aus der Tabelle wählen'}
+                  </h2>
+                  {itemDetail && (itemDetail.item.packagedVolume != null || itemDetail.item.volume != null) && (() => {
+                    const pkg = itemDetail.item.packagedVolume;
+                    const raw = itemDetail.item.volume;
+                    const hasDiff =
+                      pkg != null && raw != null && Math.abs(pkg - raw) > Math.max(0.001, raw * 0.001);
+                    return (
+                      <span
+                        className="font-mono text-[11px] tabular-nums text-[#94a3b8]"
+                        title={
+                          hasDiff
+                            ? `Verpackt: ${formatVolumeM3(pkg)} · Montiert: ${formatVolumeM3(raw)}`
+                            : `Volumen: ${formatVolumeM3(pkg ?? raw)}`
+                        }
+                      >
+                        {hasDiff
+                          ? `${formatVolumeM3(pkg)} verpackt · ${formatVolumeM3(raw)}`
+                          : formatVolumeM3(pkg ?? raw)}
+                      </span>
+                    );
+                  })()}
+                </div>
                 {itemDetail && (() => {
                   const focusedAvg5d =
                     itemDetail.item.avg5d ??

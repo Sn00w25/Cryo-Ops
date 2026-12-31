@@ -79,6 +79,15 @@ import {
   setWatcherEmitter,
   stopWatcher,
 } from './server/watcher.ts';
+import {
+  evaluateIndustryBlueprint,
+  evaluatePiSchematics,
+  getBlueprintRelatedTypeIds,
+  getIndustrySdeStats,
+  getPiRelatedTypeIds,
+  searchIndustryBlueprints,
+  type IndustryPriceMetric,
+} from './server/sdeIndustry.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -1233,6 +1242,158 @@ async function startServer(): Promise<void> {
     } catch (err: unknown) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // ============================================================================
+  // Industry (Manufacturing & Reactions) + Planetary Industry (PI) SDE Routes
+  // ============================================================================
+
+  const parsePriceMetric = (val: unknown): IndustryPriceMetric =>
+    val === 'buyMax' || val === 'avg30d' ? val : 'sellMin';
+
+  app.get('/api/industry/blueprints', (req, res) => {
+    const q = String(req.query.q ?? '').slice(0, 120);
+    const actRaw = String(req.query.activity ?? 'all');
+    const activity =
+      actRaw === 'manufacturing' || actRaw === 'reaction' ? actRaw : 'all';
+    const limit = parsePositiveInt(req.query.limit) ?? 60;
+    res.json({
+      blueprints: searchIndustryBlueprints({ query: q, activity, limit }),
+      stats: getIndustrySdeStats(),
+    });
+  });
+
+  app.post('/api/industry/blueprint/evaluate', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const blueprintTypeId = parsePositiveInt(body.blueprintTypeId);
+    if (blueprintTypeId === null) {
+      res.status(400).json({ error: 'Ungültige Blueprint-Type-ID.' });
+      return;
+    }
+    const regionId = parsePositiveInt(body.regionId) ?? getSettings().defaultRegionId;
+    const activity =
+      body.activity === 'manufacturing' || body.activity === 'reaction'
+        ? body.activity
+        : undefined;
+    const excludeFlags = parseExcludeFromBody(body);
+
+    const priceOverrides: Record<number, number> = {};
+    if (body.priceOverrides && typeof body.priceOverrides === 'object') {
+      let count = 0;
+      for (const [k, v] of Object.entries(body.priceOverrides as Record<string, unknown>)) {
+        if (count >= 200) break;
+        const tid = Number(k);
+        const price = Number(v);
+        if (Number.isInteger(tid) && tid > 0 && Number.isFinite(price) && price >= 0) {
+          priceOverrides[tid] = price;
+          count++;
+        }
+      }
+    }
+
+    const evaluation = evaluateIndustryBlueprint({
+      blueprintTypeId,
+      activity,
+      regionId,
+      excludeFlags,
+      runs: Number.isFinite(Number(body.runs)) ? Number(body.runs) : 1,
+      meLevel: Number.isFinite(Number(body.meLevel)) ? Number(body.meLevel) : 10,
+      teLevel: Number.isFinite(Number(body.teLevel)) ? Number(body.teLevel) : 20,
+      facilityMaterialBonusPct: Number.isFinite(Number(body.facilityMaterialBonusPct))
+        ? Number(body.facilityMaterialBonusPct)
+        : 0,
+      facilityTimeBonusPct: Number.isFinite(Number(body.facilityTimeBonusPct))
+        ? Number(body.facilityTimeBonusPct)
+        : 0,
+      systemCostIndexPct: Number.isFinite(Number(body.systemCostIndexPct))
+        ? Number(body.systemCostIndexPct)
+        : 3.0,
+      facilityTaxPct: Number.isFinite(Number(body.facilityTaxPct))
+        ? Number(body.facilityTaxPct)
+        : 0.25,
+      salesTaxPct: Number.isFinite(Number(body.salesTaxPct))
+        ? Number(body.salesTaxPct)
+        : 3.6,
+      inputPriceMetric: parsePriceMetric(body.inputPriceMetric),
+      outputPriceMetric: parsePriceMetric(body.outputPriceMetric),
+      priceOverrides,
+    });
+
+    if (!evaluation) {
+      res.status(404).json({ error: 'Blueprint nicht im SDE-Katalog gefunden.' });
+      return;
+    }
+    res.json({ evaluation });
+  });
+
+  app.post('/api/industry/pi/evaluate', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const regionId = parsePositiveInt(body.regionId) ?? getSettings().defaultRegionId;
+    const excludeFlags = parseExcludeFromBody(body);
+    const tierRaw = parseOptionalPositiveInt(body.tier);
+    const tier = tierRaw != null && tierRaw >= 1 && tierRaw <= 4 ? tierRaw : null;
+
+    const schematics = evaluatePiSchematics({
+      regionId,
+      excludeFlags,
+      tier,
+      pocoTaxPct: Number.isFinite(Number(body.pocoTaxPct)) ? Number(body.pocoTaxPct) : 10,
+      salesTaxPct: Number.isFinite(Number(body.salesTaxPct)) ? Number(body.salesTaxPct) : 3.6,
+      includeImportTax: body.includeImportTax !== false,
+      inputPriceMetric: parsePriceMetric(body.inputPriceMetric),
+      outputPriceMetric: parsePriceMetric(body.outputPriceMetric),
+    });
+
+    res.json({ schematics, stats: getIndustrySdeStats() });
+  });
+
+  app.post('/api/industry/sync-prices', (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const regionId = parsePositiveInt(body.regionId) ?? getSettings().defaultRegionId;
+    if (getSyncStatus().running) {
+      res.status(409).json({ error: 'Es läuft bereits ein Markt-Abruf.' });
+      return;
+    }
+
+    const typeIdSet = new Set<number>();
+    if (Array.isArray(body.typeIds)) {
+      for (const id of body.typeIds) {
+        const n = parsePositiveInt(id);
+        if (n !== null) typeIdSet.add(n);
+      }
+    }
+    const bpId = parsePositiveInt(body.blueprintTypeId);
+    if (bpId !== null) {
+      const act =
+        body.activity === 'manufacturing' || body.activity === 'reaction'
+          ? body.activity
+          : undefined;
+      for (const id of getBlueprintRelatedTypeIds(bpId, act)) {
+        typeIdSet.add(id);
+      }
+    }
+    if (body.mode === 'pi') {
+      const tierRaw = parseOptionalPositiveInt(body.piTier);
+      for (const id of getPiRelatedTypeIds(tierRaw ?? null)) {
+        typeIdSet.add(id);
+      }
+    }
+
+    const typeIds = Array.from(typeIdSet).slice(0, 400);
+    if (typeIds.length === 0) {
+      res.status(400).json({ error: 'Keine gültigen Item-IDs für den Preis-Sync.' });
+      return;
+    }
+
+    runPriceSync({
+      regionId,
+      typeIds,
+      includeHistory: true,
+      includeOrders: true,
+      forceHistory: false,
+    }).catch(() => {});
+
+    res.status(202).json({ status: getSyncStatus(), count: typeIds.length });
   });
 
   // Also expose archived logs directory info cleanly
