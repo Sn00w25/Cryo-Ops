@@ -56,16 +56,21 @@ fs.cpSync(distSrcDir, distOutDir, { recursive: true });
 fs.rmSync(path.join(distOutDir, 'src'), { recursive: true, force: true });
 fs.rmSync(path.join(distOutDir, 'assets', 'aistudio'), { recursive: true, force: true });
 
-// 4b. Copy all bundled EVE SDE seed files (marketplace, stargates, industry/PI) into portable app/data
-const sdeDataSrcDir = path.join(rootDir, 'server', 'data');
-if (fs.existsSync(sdeDataSrcDir)) {
-  const appDataDir = path.join(appOutDir, 'data');
-  fs.mkdirSync(appDataDir, { recursive: true });
-  for (const file of fs.readdirSync(sdeDataSrcDir)) {
-    if (file.endsWith('.json.gz')) {
-      fs.copyFileSync(path.join(sdeDataSrcDir, file), path.join(appDataDir, file));
-    }
+// 4b. Copy all bundled EVE SDE seed files (marketplace, stargates, industry/PI) into portable app/sde-data
+const requiredSdeFiles = [
+  'market-sde-seed.json.gz',
+  'stargate-graph.json.gz',
+  'industry-sde.json.gz',
+];
+const sdeDataSrcDir = path.join(rootDir, 'server', 'sde-data');
+const appSdeDir = path.join(appOutDir, 'sde-data');
+fs.mkdirSync(appSdeDir, { recursive: true });
+for (const file of requiredSdeFiles) {
+  const srcPath = path.join(sdeDataSrcDir, file);
+  if (!fs.existsSync(srcPath)) {
+    throw new Error(`[Cryo Ops] Pflicht-SDE-Datei fehlt: ${srcPath}`);
   }
+  fs.copyFileSync(srcPath, path.join(appSdeDir, file));
 }
 
 // 5. Write version manifest inside app/

@@ -4,7 +4,7 @@ dist/
 coverage/
 portable-build/
 downloads/
-data/
+/data/
 imported-logs/
 watch-inbox/
 app-next/

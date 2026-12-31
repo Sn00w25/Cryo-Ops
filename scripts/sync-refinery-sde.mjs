@@ -20,9 +20,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const REFINERY_OUTPUT_FILE = path.join(ROOT_DIR, 'shared', 'refinerySdeCatalog.ts');
-const MARKET_SEED_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'data', 'market-sde-seed.json.gz');
-const STARGATE_GRAPH_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'data', 'stargate-graph.json.gz');
-const INDUSTRY_SDE_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'data', 'industry-sde.json.gz');
+const MARKET_SEED_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'sde-data', 'market-sde-seed.json.gz');
+const STARGATE_GRAPH_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'sde-data', 'stargate-graph.json.gz');
+const INDUSTRY_SDE_OUTPUT_FILE = path.join(ROOT_DIR, 'server', 'sde-data', 'industry-sde.json.gz');
 
 const CCP_SDE_URL =
   'https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip';
