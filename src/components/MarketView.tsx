@@ -2511,6 +2511,8 @@ export function MarketView({
           typeId={itemDetail.item.typeId}
           itemName={itemDetail.item.name}
           currentRegionId={regionId}
+          excludeFlags={excludeFlags}
+          onUpdateExcludeFlags={onUpdateExcludeFlags}
           onClose={() => setCompareOpen(false)}
           onSelectRegion={(nextRegionId) => setRegionId(nextRegionId)}
           onOrdersUpdated={() => {

@@ -40,7 +40,6 @@ import {
   updateSession,
   updateSettings,
   upsertItemTypes,
-  upsertRegionPriceQuote,
 } from './server/db.ts';
 import {
   applyPortableUpdate,
@@ -88,6 +87,7 @@ import {
   searchIndustryBlueprints,
   type IndustryPriceMetric,
 } from './server/sdeIndustry.ts';
+import { computeOfflineRouteJumps } from './server/sdeRouting.ts';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -166,6 +166,21 @@ function parseExcludeFromQuery(query: Request['query']): ExcludeFlags {
     npcStations: toBool(query.npcStations),
     playerStations: toBool(query.playerStations),
   };
+}
+
+function parseExcludeFromBody(body: Record<string, unknown>): ExcludeFlags {
+  if (body.excludeFlags && typeof body.excludeFlags === 'object') {
+    const f = body.excludeFlags as Record<string, unknown>;
+    return {
+      ...DEFAULT_EXCLUDE_FLAGS,
+      nullsec: Boolean(f.nullsec),
+      lowsec: Boolean(f.lowsec),
+      highsec: Boolean(f.highsec),
+      npcStations: Boolean(f.npcStations),
+      playerStations: Boolean(f.playerStations),
+    };
+  }
+  return getSettings().excludeFlags;
 }
 
 async function startServer(): Promise<void> {
@@ -620,13 +635,26 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.get('/api/routes/jumps', (req, res) => {
+    const from = parsePositiveInt(req.query.from);
+    const to = parsePositiveInt(req.query.to);
+    if (from === null || to === null) {
+      res.status(400).json({ error: 'Ungültige System-IDs.' });
+      return;
+    }
+    const shortestJumps = computeOfflineRouteJumps(from, to, 'shortest');
+    const secureJumps = computeOfflineRouteJumps(from, to, 'secure');
+    res.json({ from, to, shortestJumps, secureJumps });
+  });
+
   app.get('/api/market/items/:typeId/compare', (req, res) => {
     const typeId = Number(req.params.typeId);
     if (!Number.isInteger(typeId) || typeId <= 0) {
       res.status(400).json({ error: 'Ungültige Item-ID.' });
       return;
     }
-    const quotes = getRegionPriceQuotes(typeId);
+    const excludeFlags = parseExcludeFromQuery(req.query);
+    const quotes = getRegionPriceQuotes(typeId, excludeFlags);
     let lastFetchedAt: string | null = null;
     for (const q of quotes) {
       if (q.fetchedAt && (!lastFetchedAt || q.fetchedAt > lastFetchedAt)) {
@@ -644,6 +672,7 @@ async function startServer(): Promise<void> {
     }
 
     const scope = req.body?.scope === 'all' ? 'all' : 'hubs';
+    const excludeFlags = parseExcludeFromBody((req.body ?? {}) as Record<string, unknown>);
     const abort = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abort.abort();
@@ -672,20 +701,18 @@ async function startServer(): Promise<void> {
         targetRegions = targetRegions.filter((r) => r.isHub);
       }
 
-      const existingQuotes = getRegionPriceQuotes(typeId);
+      const existingQuotes = getRegionPriceQuotes(typeId, excludeFlags);
       const cachedQuotes = new Map(existingQuotes.map((q) => [q.regionId, q]));
 
       writeLine({ type: 'start', total: targetRegions.length });
       const stats = await compareItemAcrossRegions({
         typeId,
         regions: targetRegions,
+        excludeFlags,
         cachedQuotes,
         signal: abort.signal,
         onQuote: (quote, completed, total, ruleExceeded) => {
-          const savedQuote = quote.error
-            ? quote
-            : { ...quote, fetchedAt: upsertRegionPriceQuote(typeId, quote) };
-          writeLine({ type: 'quote', quote: savedQuote, completed, total, ruleExceeded });
+          writeLine({ type: 'quote', quote, completed, total, ruleExceeded });
         },
       });
       writeLine({ type: 'done', fetched: stats.fetched, ruleExceeded: stats.ruleExceeded });
@@ -933,21 +960,6 @@ async function startServer(): Promise<void> {
       salesTaxPct: Number.isFinite(rawTax) ? Math.max(0, Math.min(25, rawTax)) : 4.5,
       brokerFeePct: Number.isFinite(rawBroker) ? Math.max(0, Math.min(25, rawBroker)) : 3.0,
     };
-  };
-
-  const parseExcludeFromBody = (body: Record<string, unknown>): ExcludeFlags => {
-    if (body.excludeFlags && typeof body.excludeFlags === 'object') {
-      const f = body.excludeFlags as Record<string, unknown>;
-      return {
-        ...DEFAULT_EXCLUDE_FLAGS,
-        nullsec: Boolean(f.nullsec),
-        lowsec: Boolean(f.lowsec),
-        highsec: Boolean(f.highsec),
-        npcStations: Boolean(f.npcStations),
-        playerStations: Boolean(f.playerStations),
-      };
-    }
-    return getSettings().excludeFlags;
   };
 
   app.get('/api/scanner/status', (_req, res) => {

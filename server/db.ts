@@ -661,9 +661,161 @@ export function getRegions(): RegionInfo[] {
   }));
 }
 
-export function getRegionPriceQuotes(typeId: number): RegionPriceQuote[] {
+function hasAnyExcludeFlag(flags?: ExcludeFlags): boolean {
+  if (!flags) return false;
+  return Boolean(
+    flags.nullsec || flags.lowsec || flags.highsec || flags.npcStations || flags.playerStations,
+  );
+}
+
+interface SnapshotOrderQuoteRow {
+  region_id: number;
+  is_buy: number;
+  price: number;
+  volume_remain: number;
+  system_id: number;
+  security_status: number | null;
+  is_player_structure: number;
+  fetched_at: string;
+}
+
+function aggregateFilteredOrderRows(
+  rows: SnapshotOrderQuoteRow[],
+  flags: ExcludeFlags,
+): {
+  sellMin: number | null;
+  sellVolume: number;
+  sellCount: number;
+  sellMinSystemId: number | null;
+  sellMinSecurity: number | null;
+  buyMax: number | null;
+  buyVolume: number;
+  buyCount: number;
+  buyMaxSystemId: number | null;
+  buyMaxSecurity: number | null;
+  fetchedAt: string | undefined;
+} {
+  let sellMin: number | null = null;
+  let sellVolume = 0;
+  let sellCount = 0;
+  let sellMinSystemId: number | null = null;
+  let sellMinSecurity: number | null = null;
+  let buyMax: number | null = null;
+  let buyVolume = 0;
+  let buyCount = 0;
+  let buyMaxSystemId: number | null = null;
+  let buyMaxSecurity: number | null = null;
+  let fetchedAt: string | undefined;
+
+  for (const r of rows) {
+    if (!fetchedAt || r.fetched_at > fetchedAt) fetchedAt = r.fetched_at;
+    const sec = r.security_status != null ? Number(r.security_status) : null;
+    if (isOrderExcluded(sec, r.is_player_structure === 1, flags)) continue;
+    const price = Number(r.price);
+    const vol = Number(r.volume_remain ?? 0);
+    if (!Number.isFinite(price) || price <= 0) continue;
+
+    if (r.is_buy === 1) {
+      buyCount++;
+      buyVolume += vol;
+      if (buyMax == null || price > buyMax) {
+        buyMax = price;
+        buyMaxSystemId = r.system_id > 0 ? Number(r.system_id) : null;
+        buyMaxSecurity = sec;
+      }
+    } else {
+      sellCount++;
+      sellVolume += vol;
+      if (sellMin == null || price < sellMin) {
+        sellMin = price;
+        sellMinSystemId = r.system_id > 0 ? Number(r.system_id) : null;
+        sellMinSecurity = sec;
+      }
+    }
+  }
+
+  return {
+    sellMin,
+    sellVolume,
+    sellCount,
+    sellMinSystemId,
+    sellMinSecurity,
+    buyMax,
+    buyVolume,
+    buyCount,
+    buyMaxSystemId,
+    buyMaxSecurity,
+    fetchedAt,
+  };
+}
+
+export function getRegionPriceQuoteForRegion(
+  typeId: number,
+  region: RegionInfo,
+  excludeFlags: ExcludeFlags = DEFAULT_EXCLUDE_FLAGS,
+): RegionPriceQuote {
   const db = getDb();
+  const latest = db
+    .prepare(
+      `SELECT MAX(fetched_at) AS max_fetched
+       FROM order_snapshots
+       WHERE region_id = ? AND type_id = ?`,
+    )
+    .get(region.regionId, typeId) as { max_fetched: string | null } | undefined;
+
+  if (!latest?.max_fetched) {
+    return {
+      regionId: region.regionId,
+      regionName: region.name,
+      hubName: region.hubName,
+      isHub: region.isHub,
+      sellMin: null,
+      sellVolume: 0,
+      sellCount: 0,
+      sellMinSystemId: null,
+      sellMinSecurity: null,
+      buyMax: null,
+      buyVolume: 0,
+      buyCount: 0,
+      buyMaxSystemId: null,
+      buyMaxSecurity: null,
+    };
+  }
+
   const rows = db
+    .prepare(
+      `SELECT
+         o.region_id,
+         o.is_buy,
+         o.price,
+         o.volume_remain,
+         o.system_id,
+         COALESCE(o.security_status, ss.security_status) AS security_status,
+         o.is_player_structure,
+         o.fetched_at
+       FROM order_snapshots o
+       LEFT JOIN solar_systems ss ON ss.system_id = o.system_id
+       WHERE o.region_id = ? AND o.type_id = ? AND o.fetched_at = ?`,
+    )
+    .all(region.regionId, typeId, latest.max_fetched) as unknown as SnapshotOrderQuoteRow[];
+
+  const agg = aggregateFilteredOrderRows(rows, excludeFlags);
+  return {
+    regionId: region.regionId,
+    regionName: region.name,
+    hubName: region.hubName,
+    isHub: region.isHub,
+    ...agg,
+    fetchedAt: agg.fetchedAt ?? latest.max_fetched,
+  };
+}
+
+export function getRegionPriceQuotes(
+  typeId: number,
+  excludeFlags: ExcludeFlags = DEFAULT_EXCLUDE_FLAGS,
+): RegionPriceQuote[] {
+  const db = getDb();
+  const baseRows = db
     .prepare(
       `SELECT
          q.region_id,
@@ -698,19 +850,94 @@ export function getRegionPriceQuotes(typeId: number): RegionPriceQuote[] {
     fetched_at: string;
   }>;
 
-  return rows.map((r) => ({
-    regionId: r.region_id,
-    regionName: r.region_name,
-    hubName: r.hub_name ?? undefined,
-    isHub: r.is_hub === 1,
-    sellMin: r.sell_min,
-    sellVolume: r.sell_volume,
-    sellCount: r.sell_count,
-    buyMax: r.buy_max,
-    buyVolume: r.buy_volume,
-    buyCount: r.buy_count,
-    fetchedAt: r.fetched_at,
-  }));
+  // Load latest order_snapshots per region for this item so ExcludeFlags and best-order system IDs are always accurate
+  const snapRows = db
+    .prepare(
+      `SELECT
+         o.region_id,
+         o.is_buy,
+         o.price,
+         o.volume_remain,
+         o.system_id,
+         COALESCE(o.security_status, ss.security_status) AS security_status,
+         o.is_player_structure,
+         o.fetched_at
+       FROM order_snapshots o
+       JOIN (
+         SELECT region_id, MAX(fetched_at) AS max_fetched
+         FROM order_snapshots
+         WHERE type_id = ? AND region_id >= 10000000 AND region_id < 11000000
+         GROUP BY region_id
+       ) latest ON latest.region_id = o.region_id AND latest.max_fetched = o.fetched_at
+       LEFT JOIN solar_systems ss ON ss.system_id = o.system_id
+       WHERE o.type_id = ?`,
+    )
+    .all(typeId, typeId) as unknown as SnapshotOrderQuoteRow[];
+
+  const snapsByRegion = new Map<number, SnapshotOrderQuoteRow[]>();
+  for (const row of snapRows) {
+    let list = snapsByRegion.get(row.region_id);
+    if (!list) {
+      list = [];
+      snapsByRegion.set(row.region_id, list);
+    }
+    list.push(row);
+  }
+
+  const anyExclude = hasAnyExcludeFlag(excludeFlags);
+  const resultByRegion = new Map<number, RegionPriceQuote>();
+
+  for (const r of baseRows) {
+    const regionSnaps = snapsByRegion.get(r.region_id);
+    if (regionSnaps && regionSnaps.length > 0) {
+      const agg = aggregateFilteredOrderRows(regionSnaps, excludeFlags);
+      resultByRegion.set(r.region_id, {
+        regionId: r.region_id,
+        regionName: r.region_name,
+        hubName: r.hub_name ?? undefined,
+        isHub: r.is_hub === 1,
+        ...agg,
+        fetchedAt: r.fetched_at || agg.fetchedAt,
+      });
+    } else if (!anyExclude || (r.sell_count === 0 && r.buy_count === 0)) {
+      resultByRegion.set(r.region_id, {
+        regionId: r.region_id,
+        regionName: r.region_name,
+        hubName: r.hub_name ?? undefined,
+        isHub: r.is_hub === 1,
+        sellMin: r.sell_min,
+        sellVolume: r.sell_volume,
+        sellCount: r.sell_count,
+        buyMax: r.buy_max,
+        buyVolume: r.buy_volume,
+        buyCount: r.buy_count,
+        fetchedAt: r.fetched_at,
+      });
+    }
+  }
+
+  // Also include any regions that have order_snapshots (e.g. from individual market sync) even if not yet in region_price_quotes
+  const missingRegionIds = Array.from(snapsByRegion.keys()).filter((rid) => !resultByRegion.has(rid));
+  if (missingRegionIds.length > 0) {
+    const regionMeta = new Map(getRegions().map((reg) => [reg.regionId, reg]));
+    for (const rid of missingRegionIds) {
+      const reg = regionMeta.get(rid);
+      if (!reg) continue;
+      const agg = aggregateFilteredOrderRows(snapsByRegion.get(rid)!, excludeFlags);
+      resultByRegion.set(rid, {
+        regionId: reg.regionId,
+        regionName: reg.name,
+        hubName: reg.hubName,
+        isHub: reg.isHub,
+        ...agg,
+      });
+    }
+  }
+
+  return Array.from(resultByRegion.values()).sort((a, b) => {
+    if (Boolean(a.isHub) !== Boolean(b.isHub)) return a.isHub ? -1 : 1;
+    return a.regionName.localeCompare(b.regionName);
+  });
 }
 
 export function upsertRegionPriceQuote(typeId: number, quote: RegionPriceQuote): string {

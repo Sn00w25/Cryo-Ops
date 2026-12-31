@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   Globe,
+  Navigation,
   RefreshCw,
   Search,
   Square,
@@ -11,17 +12,41 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import type { RegionInfo, RegionPriceQuote } from '../../shared/types.ts';
-import { formatDateTime, formatIsk, formatNumber } from '../lib/format.ts';
+import type { ExcludeFlags, RegionInfo, RegionPriceQuote } from '../../shared/types.ts';
+import { formatDateTime, formatIsk, formatNumber, getEveSecColorClass } from '../lib/format.ts';
 
 type CompareScope = 'hubs' | 'all';
 type SortKey = 'region' | 'sellMin' | 'buyMax' | 'spread';
+
+const EXCLUDE_LABELS: Array<{ key: keyof ExcludeFlags; label: string }> = [
+  { key: 'nullsec', label: 'Nullsec' },
+  { key: 'lowsec', label: 'Lowsec' },
+  { key: 'highsec', label: 'Highsec' },
+  { key: 'npcStations', label: 'NPC Stations' },
+  { key: 'playerStations', label: 'Player Stations' },
+];
+
+// Fallback trade-hub solar systems when a legacy cached quote has no per-order systemId yet
+const HUB_SYSTEM_FALLBACK: Record<number, number> = {
+  10000002: 30000142, // The Forge -> Jita
+  10000043: 30002187, // Domain -> Amarr
+  10000032: 30002659, // Sinq Laison -> Dodixie
+  10000030: 30002510, // Heimatar -> Rens
+  10000042: 30002053, // Metropolis -> Hek
+};
+
+function formatSecBadge(sec: number | null | undefined): string | null {
+  if (sec == null || !Number.isFinite(sec)) return null;
+  return sec.toFixed(1);
+}
 
 interface MarketCompareModalProps {
   open: boolean;
   typeId: number;
   itemName: string;
   currentRegionId: number;
+  excludeFlags: ExcludeFlags;
+  onUpdateExcludeFlags: (flags: ExcludeFlags) => void;
   onClose: () => void;
   onSelectRegion: (regionId: number) => void;
   onOrdersUpdated?: () => void;
@@ -34,6 +59,8 @@ export function MarketCompareModal({
   typeId,
   itemName,
   currentRegionId,
+  excludeFlags,
+  onUpdateExcludeFlags,
   onClose,
   onSelectRegion,
   onOrdersUpdated,
@@ -42,6 +69,12 @@ export function MarketCompareModal({
 }: MarketCompareModalProps) {
   const [scope, setScope] = useState<CompareScope>('all');
   const [quotes, setQuotes] = useState<RegionPriceQuote[]>([]);
+  const [arbRoute, setArbRoute] = useState<{
+    from: number;
+    to: number;
+    shortestJumps: number | null;
+    secureJumps: number | null;
+  } | null>(null);
   const [loadingCache, setLoadingCache] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [statusText, setStatusText] = useState('');
@@ -78,7 +111,7 @@ export function MarketCompareModal({
       const res = await fetch(`/api/market/items/${typeId}/compare`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope: targetScope }),
+        body: JSON.stringify({ scope: targetScope, excludeFlags }),
         signal: ctrl.signal,
       });
       if (!res.ok || !res.body) {
@@ -158,6 +191,8 @@ export function MarketCompareModal({
     }
   };
 
+  const excludeKey = `${excludeFlags.nullsec}:${excludeFlags.lowsec}:${excludeFlags.highsec}:${excludeFlags.npcStations}:${excludeFlags.playerStations}`;
+
   useEffect(() => {
     if (!open) {
       stopScan();
@@ -167,12 +202,18 @@ export function MarketCompareModal({
     stopScan();
     const ctrl = new AbortController();
     setLoadingCache(true);
-    setLastScanStats(null);
-    setQuotes([]);
+
+    const params = new URLSearchParams({
+      nullsec: String(excludeFlags.nullsec),
+      lowsec: String(excludeFlags.lowsec),
+      highsec: String(excludeFlags.highsec),
+      npcStations: String(excludeFlags.npcStations),
+      playerStations: String(excludeFlags.playerStations),
+    });
 
     void (async () => {
       try {
-        const res = await fetch(`/api/market/items/${typeId}/compare`, {
+        const res = await fetch(`/api/market/items/${typeId}/compare?${params.toString()}`, {
           signal: ctrl.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -199,6 +240,14 @@ export function MarketCompareModal({
       stopScan();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, typeId, excludeKey]);
+
+  useEffect(() => {
+    if (!open) {
+      setLastScanStats(null);
+      setQuotes([]);
+      setArbRoute(null);
+    }
   }, [open, typeId]);
 
   useEffect(() => {
@@ -307,6 +356,54 @@ export function MarketCompareModal({
         }
       : null;
 
+  const arbFromSystemId =
+    arbitrage && bestSell
+      ? (bestSell.sellMinSystemId ?? HUB_SYSTEM_FALLBACK[bestSell.regionId] ?? null)
+      : null;
+  const arbToSystemId =
+    arbitrage && bestBuy
+      ? (bestBuy.buyMaxSystemId ?? HUB_SYSTEM_FALLBACK[bestBuy.regionId] ?? null)
+      : null;
+
+  useEffect(() => {
+    if (!open || !arbitrage || !arbFromSystemId || !arbToSystemId) {
+      setArbRoute(null);
+      return;
+    }
+    if (arbFromSystemId === arbToSystemId) {
+      setArbRoute({
+        from: arbFromSystemId,
+        to: arbToSystemId,
+        shortestJumps: 0,
+        secureJumps: 0,
+      });
+      return;
+    }
+    const ctrl = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetch(
+          `/api/routes/jumps?from=${arbFromSystemId}&to=${arbToSystemId}`,
+          { signal: ctrl.signal },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          from: number;
+          to: number;
+          shortestJumps: number | null;
+          secureJumps: number | null;
+        };
+        if (!ctrl.signal.aborted) {
+          setArbRoute(data);
+        }
+      } catch {
+        // ignore abort / transient route errors
+      }
+    })();
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, Boolean(arbitrage), arbFromSystemId, arbToSystemId]);
+
   if (!open) return null;
 
   return (
@@ -397,6 +494,55 @@ export function MarketCompareModal({
           </div>
         </div>
 
+        {/* Exclude Filter Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0c0f15] px-6 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 font-mono text-[10px] tracking-[0.12em] text-[#667085] uppercase">
+              Exclude:
+            </span>
+            {EXCLUDE_LABELS.map(({ key, label }) => {
+              const active = excludeFlags[key];
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={scanning}
+                  onClick={() => onUpdateExcludeFlags({ ...excludeFlags, [key]: !active })}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 whitespace-nowrap disabled:opacity-50 ${
+                    active
+                      ? 'border-[#fda4af]/45 bg-[#fda4af]/12 text-[#fecdd3] line-through'
+                      : 'border-white/[0.08] bg-[#171b22] text-[#98a2b3] hover:border-white/[0.16] hover:text-[#f3f5f8]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+          {(excludeFlags.nullsec ||
+            excludeFlags.lowsec ||
+            excludeFlags.highsec ||
+            excludeFlags.npcStations ||
+            excludeFlags.playerStations) && (
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={() =>
+                onUpdateExcludeFlags({
+                  nullsec: false,
+                  lowsec: false,
+                  highsec: false,
+                  npcStations: false,
+                  playerStations: false,
+                })
+              }
+              className="font-mono text-[10px] text-[#98a2b3] underline decoration-white/20 underline-offset-2 transition-colors hover:text-[#f3f5f8] disabled:opacity-50"
+            >
+              Filter zurücksetzen
+            </button>
+          )}
+        </div>
+
         {/* Progress Bar */}
         {scanning && (
           <div className="border-b border-white/[0.06] bg-[#12161e] px-6 py-2.5">
@@ -454,17 +600,27 @@ export function MarketCompareModal({
                 </span>
               )}
             </div>
-            <div className="mt-1.5 flex items-center justify-between text-xs text-[#98a2b3]">
-              <span className="truncate font-medium text-[#f3f5f8]">
-                {bestSell
-                  ? bestSell.hubName
-                    ? `${bestSell.regionName} · ${bestSell.hubName}`
-                    : bestSell.regionName
-                  : scanning
-                    ? 'Suche…'
-                    : scopedQuotes.length === 0
-                      ? 'Noch nicht abgefragt'
-                      : 'Keine Sell Orders gefunden'}
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-[#98a2b3]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-[#f3f5f8]">
+                <span className="truncate">
+                  {bestSell
+                    ? bestSell.hubName
+                      ? `${bestSell.regionName} · ${bestSell.hubName}`
+                      : bestSell.regionName
+                    : scanning
+                      ? 'Suche…'
+                      : scopedQuotes.length === 0
+                        ? 'Noch nicht abgefragt'
+                        : 'Keine Sell Orders gefunden'}
+                </span>
+                {bestSell && formatSecBadge(bestSell.sellMinSecurity) && (
+                  <span
+                    className={`shrink-0 font-mono text-[10px] font-semibold tabular-nums ${getEveSecColorClass(bestSell.sellMinSecurity ?? null)}`}
+                    title="Security-Status des günstigsten Sell-Order-Systems"
+                  >
+                    {formatSecBadge(bestSell.sellMinSecurity)}
+                  </span>
+                )}
               </span>
               {bestSell && (
                 <span className="shrink-0 font-mono text-[11px] text-[#667085] tabular-nums">
@@ -503,17 +659,27 @@ export function MarketCompareModal({
                 </span>
               )}
             </div>
-            <div className="mt-1.5 flex items-center justify-between text-xs text-[#98a2b3]">
-              <span className="truncate font-medium text-[#f3f5f8]">
-                {bestBuy
-                  ? bestBuy.hubName
-                    ? `${bestBuy.regionName} · ${bestBuy.hubName}`
-                    : bestBuy.regionName
-                  : scanning
-                    ? 'Suche…'
-                    : scopedQuotes.length === 0
-                      ? 'Noch nicht abgefragt'
-                      : 'Keine Buy Orders gefunden'}
+            <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-[#98a2b3]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-[#f3f5f8]">
+                <span className="truncate">
+                  {bestBuy
+                    ? bestBuy.hubName
+                      ? `${bestBuy.regionName} · ${bestBuy.hubName}`
+                      : bestBuy.regionName
+                    : scanning
+                      ? 'Suche…'
+                      : scopedQuotes.length === 0
+                        ? 'Noch nicht abgefragt'
+                        : 'Keine Buy Orders gefunden'}
+                </span>
+                {bestBuy && formatSecBadge(bestBuy.buyMaxSecurity) && (
+                  <span
+                    className={`shrink-0 font-mono text-[10px] font-semibold tabular-nums ${getEveSecColorClass(bestBuy.buyMaxSecurity ?? null)}`}
+                    title="Security-Status des höchsten Buy-Order-Systems"
+                  >
+                    {formatSecBadge(bestBuy.buyMaxSecurity)}
+                  </span>
+                )}
               </span>
               {bestBuy && (
                 <span className="shrink-0 font-mono text-[11px] text-[#667085] tabular-nums">
@@ -525,16 +691,41 @@ export function MarketCompareModal({
 
           {arbitrage && bestSell && bestBuy && (
             <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#86efac]/20 bg-[#86efac]/[0.05] px-4 py-2 text-xs">
-              <span className="text-[#d5d9e0]">
-                Cross-Region-Arbitrage:{' '}
-                <strong className="text-[#f3f5f8]">
-                  {bestSell.hubName ?? bestSell.regionName}
-                </strong>{' '}
-                →{' '}
-                <strong className="text-[#f3f5f8]">
-                  {bestBuy.hubName ?? bestBuy.regionName}
-                </strong>
-              </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#d5d9e0]">
+                <span>
+                  Cross-Region-Arbitrage:{' '}
+                  <strong className="text-[#f3f5f8]">
+                    {bestSell.hubName ?? bestSell.regionName}
+                  </strong>{' '}
+                  →{' '}
+                  <strong className="text-[#f3f5f8]">
+                    {bestBuy.hubName ?? bestBuy.regionName}
+                  </strong>
+                </span>
+                {arbRoute && arbRoute.shortestJumps != null && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-md border border-[#93c5fd]/25 bg-[#93c5fd]/10 px-2 py-0.5 font-mono text-[11px] font-medium text-[#bfdbfe] tabular-nums"
+                    title={
+                      arbRoute.secureJumps != null
+                        ? `Kürzeste Route: ${arbRoute.shortestJumps} Sprünge · Sichere Highsec-Route: ${arbRoute.secureJumps} Sprünge`
+                        : `Kürzeste Route: ${arbRoute.shortestJumps} Sprünge`
+                    }
+                  >
+                    <Navigation className="h-3 w-3 shrink-0" />
+                    <span>
+                      {arbRoute.shortestJumps === 0
+                        ? '0 Sprünge (gleiches System)'
+                        : `Min. ${arbRoute.shortestJumps} ${arbRoute.shortestJumps === 1 ? 'Sprung' : 'Sprünge'}`}
+                    </span>
+                    {arbRoute.secureJumps != null &&
+                      arbRoute.secureJumps !== arbRoute.shortestJumps && (
+                        <span className="text-[#93c5fd]/80">
+                          ({arbRoute.secureJumps} Highsec)
+                        </span>
+                      )}
+                  </span>
+                )}
+              </div>
               <span className="font-mono font-semibold text-[#86efac] tabular-nums">
                 +{formatIsk(arbitrage.diff, true)} (+
                 {arbitrage.pct.toLocaleString('de-DE', {
@@ -672,7 +863,16 @@ export function MarketCompareModal({
                           isBestSell ? 'font-bold text-[#86efac]' : 'text-[#d5d9e0]'
                         }`}
                       >
-                        {formatIsk(q.sellMin, true)}
+                        <span className="inline-flex items-center justify-end gap-1.5">
+                          <span>{formatIsk(q.sellMin, true)}</span>
+                          {formatSecBadge(q.sellMinSecurity) && (
+                            <span
+                              className={`text-[10px] font-semibold ${getEveSecColorClass(q.sellMinSecurity ?? null)}`}
+                            >
+                              {formatSecBadge(q.sellMinSecurity)}
+                            </span>
+                          )}
+                        </span>
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono text-[#667085] tabular-nums whitespace-nowrap">
                         {q.sellVolume > 0 ? formatNumber(q.sellVolume) : '—'}
@@ -682,7 +882,16 @@ export function MarketCompareModal({
                           isBestBuy ? 'font-bold text-[#93c5fd]' : 'text-[#d5d9e0]'
                         }`}
                       >
-                        {formatIsk(q.buyMax, true)}
+                        <span className="inline-flex items-center justify-end gap-1.5">
+                          <span>{formatIsk(q.buyMax, true)}</span>
+                          {formatSecBadge(q.buyMaxSecurity) && (
+                            <span
+                              className={`text-[10px] font-semibold ${getEveSecColorClass(q.buyMaxSecurity ?? null)}`}
+                            >
+                              {formatSecBadge(q.buyMaxSecurity)}
+                            </span>
+                          )}
+                        </span>
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono text-[#667085] tabular-nums whitespace-nowrap">
                         {q.buyVolume > 0 ? formatNumber(q.buyVolume) : '—'}

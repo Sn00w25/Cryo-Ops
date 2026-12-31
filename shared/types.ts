@@ -127,9 +127,13 @@ export interface RegionPriceQuote {
   sellMin: number | null;
   sellVolume: number;
   sellCount: number;
+  sellMinSystemId?: number | null;
+  sellMinSecurity?: number | null;
   buyMax: number | null;
   buyVolume: number;
   buyCount: number;
+  buyMaxSystemId?: number | null;
+  buyMaxSecurity?: number | null;
   fetchedAt?: string;
   error?: string;
 }

@@ -253,4 +253,105 @@ describe('EVE SDE 4-Node Integration (Routing, NPC Stations, Volumes, Industry &
     assert.equal(bacteria.netProfitPerCycle, 13_450);
     assert.equal(bacteria.netProfitPerHour, 26_900);
   });
+
+  it('filters Region Comparison quotes by Nullsec/Lowsec/Highsec and exposes exact systems for Cross-Region jump count', () => {
+    const typeId = 34; // Tritanium
+    const now = new Date().toISOString();
+
+    // The Forge (10000002): cheap Lowsec sell (4.0), medium Highsec sell in Jita (5.5), Highsec buy (5.0)
+    dbMod.saveOrderSnapshot(10000002, typeId, now, [
+      {
+        isBuy: false,
+        price: 4.0,
+        volumeRemain: 10_000,
+        locationId: 60004588,
+        systemId: 30000119, // lowsec system
+        securityStatus: 0.2,
+        isPlayerStructure: false,
+      },
+      {
+        isBuy: false,
+        price: 5.5,
+        volumeRemain: 50_000,
+        locationId: 60003760,
+        systemId: 30000142, // Jita (0.9)
+        securityStatus: 0.9,
+        isPlayerStructure: false,
+      },
+      {
+        isBuy: true,
+        price: 5.0,
+        volumeRemain: 20_000,
+        locationId: 60003760,
+        systemId: 30000142,
+        securityStatus: 0.9,
+        isPlayerStructure: false,
+      },
+    ]);
+
+    // Domain (10000043): very high Nullsec buy (12.0), medium Highsec buy in Amarr (7.5)
+    dbMod.saveOrderSnapshot(10000043, typeId, now, [
+      {
+        isBuy: true,
+        price: 12.0,
+        volumeRemain: 5_000,
+        locationId: 1020000000001,
+        systemId: 30002190,
+        securityStatus: -0.4,
+        isPlayerStructure: true,
+      },
+      {
+        isBuy: true,
+        price: 7.5,
+        volumeRemain: 30_000,
+        locationId: 60008494,
+        systemId: 30002187, // Amarr (1.0)
+        securityStatus: 1.0,
+        isPlayerStructure: false,
+      },
+    ]);
+
+    // Without exclusions: Lowsec sell 4.0 in The Forge, Nullsec buy 12.0 in Domain
+    const unfiltered = dbMod.getRegionPriceQuotes(typeId, NO_EXCLUDE);
+    const forgeAll = unfiltered.find((q) => q.regionId === 10000002);
+    const domainAll = unfiltered.find((q) => q.regionId === 10000043);
+    assert.equal(forgeAll?.sellMin, 4.0);
+    assert.equal(forgeAll?.sellMinSystemId, 30000119);
+    assert.equal(domainAll?.buyMax, 12.0);
+    assert.equal(domainAll?.buyMaxSystemId, 30002190);
+
+    // Excluding Nullsec + Lowsec: only Jita sell (5.5) and Amarr buy (7.5) remain
+    const highsecOnly = dbMod.getRegionPriceQuotes(typeId, {
+      ...NO_EXCLUDE,
+      nullsec: true,
+      lowsec: true,
+    });
+    const forgeHs = highsecOnly.find((q) => q.regionId === 10000002);
+    const domainHs = highsecOnly.find((q) => q.regionId === 10000043);
+    assert.equal(forgeHs?.sellMin, 5.5);
+    assert.equal(forgeHs?.sellMinSystemId, 30000142);
+    assert.equal(forgeHs?.sellMinSecurity, 0.9);
+    assert.equal(domainHs?.buyMax, 7.5);
+    assert.equal(domainHs?.buyMaxSystemId, 30002187);
+    assert.equal(domainHs?.buyMaxSecurity, 1.0);
+
+    // Cross-Region Arbitrage minimum jumps between Jita (sell) and Amarr (buy)
+    assert.equal(
+      computeOfflineRouteJumps(forgeHs!.sellMinSystemId!, domainHs!.buyMaxSystemId!, 'shortest'),
+      11,
+    );
+    assert.equal(
+      computeOfflineRouteJumps(forgeHs!.sellMinSystemId!, domainHs!.buyMaxSystemId!, 'secure'),
+      34,
+    );
+
+    // Excluding Highsec removes Jita/Amarr highsec orders
+    const noHighsec = dbMod.getRegionPriceQuotes(typeId, {
+      ...NO_EXCLUDE,
+      highsec: true,
+    });
+    const forgeNoHs = noHighsec.find((q) => q.regionId === 10000002);
+    assert.equal(forgeNoHs?.sellMin, 4.0);
+    assert.equal(forgeNoHs?.buyMax, null);
+  });
 });

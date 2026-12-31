@@ -2,6 +2,7 @@ import {
   MARKET_HISTORY_TTL_MS,
   MARKET_ORDERS_TTL_MS,
   type EsiBudgetStatus,
+  type ExcludeFlags,
   type PriceHistoryPoint,
   type RegionInfo,
   type RegionPriceQuote,
@@ -12,6 +13,7 @@ import {
   type SyncJobStatus,
 } from '../shared/types.ts';
 import {
+  DEFAULT_EXCLUDE_FLAGS,
   getCachedRouteJumps,
   getCachedStationNames,
   getCachedSystemSecurity,
@@ -19,6 +21,7 @@ import {
   getDb,
   getDbMarketStats,
   getHistoryCoverage,
+  getRegionPriceQuoteForRegion,
   getRegions,
   getScannerRegionScans,
   getSyncCacheTimestamp,
@@ -29,6 +32,7 @@ import {
   upsertCharacterIds,
   upsertItemTypes,
   upsertMarketGroups,
+  upsertRegionPriceQuote,
   upsertRegions,
   upsertRouteJumps,
   upsertStationNames,
@@ -1178,11 +1182,13 @@ export async function resolveOrderStations(
 export async function compareItemAcrossRegions(params: {
   typeId: number;
   regions: RegionInfo[];
+  excludeFlags?: ExcludeFlags;
   cachedQuotes?: Map<number, RegionPriceQuote>;
   signal?: AbortSignal;
   onQuote: (quote: RegionPriceQuote, completed: number, total: number, ruleExceeded: boolean) => void;
 }): Promise<{ fetched: number; ruleExceeded: number }> {
   const { typeId, regions, cachedQuotes, signal, onQuote } = params;
+  const excludeFlags = params.excludeFlags ?? DEFAULT_EXCLUDE_FLAGS;
   const total = regions.length;
   if (total === 0) return { fetched: 0, ruleExceeded: 0 };
 
@@ -1249,26 +1255,36 @@ export async function compareItemAcrossRegions(params: {
 
       if (signal?.aborted) break;
       completed++;
-      if (!error) fetchedCount++;
-      onQuote(
-        {
-          regionId: region.regionId,
-          regionName: region.name,
-          hubName: region.hubName,
-          isHub: region.isHub,
-          sellMin,
-          sellVolume,
-          sellCount,
-          buyMax,
-          buyVolume,
-          buyCount,
-          fetchedAt: error ? undefined : fetchedAt,
-          error,
-        },
-        completed,
-        total,
-        ruleExceeded,
-      );
+
+      const rawQuote: RegionPriceQuote = {
+        regionId: region.regionId,
+        regionName: region.name,
+        hubName: region.hubName,
+        isHub: region.isHub,
+        sellMin,
+        sellVolume,
+        sellCount,
+        buyMax,
+        buyVolume,
+        buyCount,
+        fetchedAt: error ? undefined : fetchedAt,
+        error,
+      };
+
+      let displayQuote = rawQuote;
+      if (!error) {
+        fetchedCount++;
+        const savedTs = upsertRegionPriceQuote(typeId, rawQuote);
+        displayQuote =
+          collected.length > 0
+            ? {
+                ...getRegionPriceQuoteForRegion(typeId, region, excludeFlags),
+                fetchedAt: savedTs,
+              }
+            : { ...rawQuote, fetchedAt: savedTs };
+      }
+
+      onQuote(displayQuote, completed, total, ruleExceeded);
     }
   };
 
